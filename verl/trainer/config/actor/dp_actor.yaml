@@ -25,6 +25,9 @@ _target_: verl.workers.config.FSDPActorConfig
 # TODO(haibin.lin): switch to fsdp2
 strategy: fsdp
 
+# Assign each DP rank one single-GPU reference microbatch and retain its token denominator.
+align_dp_microbatch_token_mean: false
+
 # Gradient clipping for actor updates, specific to the strategy.
 grad_clip: 1.0
 

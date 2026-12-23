@@ -82,6 +82,9 @@ def hf_processor(name_or_path, **kwargs):
         # Bind vlm model's get_rope_index method to processor
         processor.config = config
         match processor.__class__.__name__:
+            case "InternVLProcessor":
+                # InternVL expands image placeholders but uses ordinary 1D RoPE.
+                pass
             case "Qwen2VLProcessor":
                 from transformers.models.qwen2_vl import Qwen2VLModel
 

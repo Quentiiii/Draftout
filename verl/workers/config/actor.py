@@ -424,6 +424,7 @@ class FSDPActorConfig(ActorConfig):
     strategy: str = "fsdp"
     grad_clip: float = 1.0
     ulysses_sequence_parallel_size: int = 1
+    align_dp_microbatch_token_mean: bool = False
     entropy_from_logits_with_chunking: bool = False
     entropy_checkpointing: bool = False
     fsdp_config: FSDPEngineConfig = field(default_factory=FSDPEngineConfig)

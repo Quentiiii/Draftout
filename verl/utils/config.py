@@ -150,6 +150,25 @@ def validate_config(
     # Actor validation done in ActorConfig.__post_init__ and validate()
     actor_config = omega_conf_to_dataclass(config.actor_rollout_ref.actor)
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
+    if getattr(actor_config, "align_dp_microbatch_token_mean", False):
+        if (
+            n_gpus != 2
+            or not config.trainer.balance_batch
+            or actor_config.use_prefix_grouper
+            or actor_config.ulysses_sequence_parallel_size != 1
+            or actor_config.shuffle
+            or config.data.train_batch_size != actor_config.ppo_mini_batch_size
+        ):
+            raise ValueError("Aligned token means require two DP ranks and one length-ordered PPO minibatch per update.")
+        if (
+            config.trainer.use_legacy_worker_impl != "enable"
+            or actor_config.strategy != "fsdp"
+            or actor_config.use_dynamic_bsz
+            or actor_config.loss_agg_mode != "token-mean"
+            or actor_config.policy_loss.loss_mode != "vanilla"
+            or actor_config.global_batch_info
+        ):
+            raise ValueError("Aligned token means require the legacy fixed-microbatch FSDP vanilla token-mean actor.")
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
         if use_reference_policy:

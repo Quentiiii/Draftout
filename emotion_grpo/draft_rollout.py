@@ -1,16 +1,18 @@
-"""Two sampled drafts, with two token-exact continuations per draft.
+"""Sample independent drafts, with token-exact continuations per draft.
 
 This is an AgentLoopManager extension, not a second rollout backend.  The
 ordinary single-turn agent remains responsible for warm-up and validation.
 Complete trajectories go through the same multimodal/padding/reward postprocessing as
 ordinary rollouts. All generation requests for an image finish before
 the manager returns control to the trainer (and hence before any update).
+Each draft releases its own continuations as soon as it finishes, without
+waiting for the other draft. Output order remains draft ID then branch ID.
 
 A malformed draft falls back to treating its complete trajectories as suffix
-tokens. An unfinished response keeps its exact sampled prefix for both
-continuations. An already terminated response is retained as one branch;
-the other is independently sampled from the original prompt. Empty initial
-responses receive two independent full completions. We never add delimiters,
+tokens. An unfinished response keeps its exact sampled prefix for every
+continuation. An already terminated response is retained as one branch;
+the remaining branches are independently sampled from the original prompt. Empty
+initial responses receive independent full completions. We never add delimiters,
 retokenize sampled tokens, or repeatedly retry an invalid format.
 Whitespace merged into the final
 ``</draft>`` token belongs to that indivisible draft boundary token.
@@ -38,10 +40,10 @@ from verl.experimental.agent_loop.single_turn_agent_loop import SingleTurnAgentL
 from verl.protocol import DataProto
 from verl.utils.transferqueue_utils import tqbridge
 
+from .draft_shape import draft_group_size
+
 
 NUM_DRAFTS = 2
-NUM_BRANCHES = 2
-TRAJECTORIES_PER_IMAGE = NUM_DRAFTS * NUM_BRANCHES
 logger = logging.getLogger(__name__)
 
 
@@ -49,15 +51,18 @@ class DraftRolloutError(ValueError):
     """An incomplete image group cannot be used for the specified estimator."""
 
 
-async def _gather_settled(*awaitables):
+async def _gather_settled(*awaitables, first_error: list[BaseException] | None = None):
     """Drain every submitted request before propagating the first failure.
 
     Cancelling a local coroutine does not abort an already submitted vLLM
     request. Shield the group even from caller cancellation, and never cancel
     siblings merely because one request failed. Results retain input order;
-    the first observed exception retains its original traceback.
+    the first observed exception retains its original traceback. Nested stages
+    may share ``first_error`` to stop submitting new stages after any failure
+    or caller cancellation, while still draining every submitted request.
     """
-    first_error = []
+    if first_error is None:
+        first_error = []
 
     async def observe(awaitable):
         try:
@@ -122,22 +127,36 @@ def validate_draft_prefix(tokenizer, token_ids: list[int], response_length: int)
     return len(token_ids)
 
 
-def split_draft_input(prompts: DataProto, num_workers: int) -> list[DataProto]:
-    """Collapse the trainer's interleaved n=4 rows, then split whole images."""
-    if num_workers < 1 or not len(prompts) or len(prompts) % TRAJECTORIES_PER_IMAGE:
-        raise DraftRolloutError("Draft rollout requires a nonempty batch of four rows per image and a worker.")
+def _rollout_group_size(config) -> int:
+    draft = config.get("draft_grpo", {})
+    count = draft.get("num_continuations_per_draft", 2)
+    try:
+        group_size = draft_group_size(
+            draft.get("num_drafts", NUM_DRAFTS), count, advantage_mode=draft.get("advantage_mode", "sae")
+        )
+    except ValueError as error:
+        raise DraftRolloutError(str(error)) from error
+    if config.actor_rollout_ref.rollout.n != group_size:
+        raise DraftRolloutError(f"Draft rollout requires rollout.n={group_size} for this branch layout.")
+    return group_size
+
+
+def split_draft_input(prompts: DataProto, num_workers: int, rows_per_image: int = 4) -> list[DataProto]:
+    """Collapse the trainer's interleaved rollout rows, then split whole images."""
+    if rows_per_image < 1 or num_workers < 1 or not len(prompts) or len(prompts) % rows_per_image:
+        raise DraftRolloutError("Draft rollout requires complete image groups and at least one image and worker.")
     if "uid" not in prompts.non_tensor_batch:
         raise DraftRolloutError("Draft rollout requires the trainer's per-image uid.")
     uids = prompts.non_tensor_batch["uid"].tolist()
     image_uids = []
-    for first in range(0, len(prompts), TRAJECTORIES_PER_IMAGE):
+    for first in range(0, len(prompts), rows_per_image):
         image_uid = uids[first]
-        if any(uid != image_uid for uid in uids[first : first + TRAJECTORIES_PER_IMAGE]):
-            raise DraftRolloutError("Expected four interleaved copies of each image (same uid).")
+        if any(uid != image_uid for uid in uids[first : first + rows_per_image]):
+            raise DraftRolloutError(f"Expected {rows_per_image} interleaved copies of each image (same uid).")
         image_uids.append(image_uid)
     if len(set(image_uids)) != len(image_uids):
         raise DraftRolloutError("Each rollout image must have a unique uid.")
-    image_rows = np.arange(0, len(prompts), TRAJECTORIES_PER_IMAGE)
+    image_rows = np.arange(0, len(prompts), rows_per_image)
     # np.array_split supports uneven B and B < worker count without padding
     # artificial images into the variance statistics.
     return [prompts[rows] for rows in np.array_split(image_rows, min(num_workers, len(image_rows)))]
@@ -147,6 +166,8 @@ class DraftImageAgent(SingleTurnAgentLoop):
     """Reuse single-turn prompt preparation; branch on sampled token IDs."""
 
     async def run_draft_rollout(self, sampling_params: dict[str, Any], **kwargs) -> list[AgentLoopOutput]:
+        num_drafts = int(self.config.get("draft_grpo", {}).get("num_drafts", NUM_DRAFTS))
+        num_continuations = _rollout_group_size(self.config) // num_drafts
         image_id = str(kwargs["uid"])
         messages = list(kwargs["raw_prompt"])
         multi_modal_data = await self.process_vision_info(messages)
@@ -162,6 +183,12 @@ class DraftImageAgent(SingleTurnAgentLoop):
             raise DraftRolloutError("Drafts and continuations must be sampled (temperature > 0).")
         if sampling_params.get("n", 1) != 1:
             raise DraftRolloutError("Each generation request samples one response; branching is explicit.")
+
+        first_error = []
+        # This ID only selects a server. AsyncLLMServerManager creates a fresh
+        # engine request ID for every call. Keep all branches of one image on
+        # that server for prefix caching, without sharing affinity across images.
+        affinity_id = uuid4().hex
 
         async def generate(ids, params, request_id, *, draft_id, branch_id=None):
             started = time.perf_counter()
@@ -182,7 +209,9 @@ class DraftImageAgent(SingleTurnAgentLoop):
                 if result.log_probs is not None and len(result.log_probs) != len(result.token_ids):
                     raise DraftRolloutError("Rollout token and log-probability lengths differ.")
                 return result, time.perf_counter() - started
-            except BaseException:
+            except BaseException as error:
+                if not first_error:
+                    first_error.append(error)
                 logger.exception(
                     "Draft generation failed: image_id=%s draft_id=%s branch_id=%s request_id=%s",
                     image_id, draft_id, branch_id, request_id,
@@ -196,39 +225,23 @@ class DraftImageAgent(SingleTurnAgentLoop):
             "include_stop_str_in_output": True,
             "ignore_eos": False,
         }
-        request_ids = [uuid4().hex for _ in range(NUM_DRAFTS)]
-        drafts = await _gather_settled(
-            *(generate(prompt_ids, draft_params, request_id, draft_id=j) for j, request_id in enumerate(request_ids))
-        )
-        # Decide segment boundaries before dispatching continuations. A format
-        # fallback keeps sampled IDs intact and assigns no tokens to draft.
-        draft_lengths = []
-        fallback_reasons = []
-        for draft_id, (draft, _) in enumerate(drafts):
-            try:
-                draft_lengths.append(validate_draft_prefix(self.tokenizer, draft.token_ids, response_length))
-                fallback_reasons.append("")
-            except DraftRolloutError as error:
-                draft_lengths.append(0)
-                fallback_reasons.append(str(error))
-                logger.warning(
-                    "Draft format fallback: image_id=%s draft_id=%s reason=%s token_count=%s token_tail=%s text_preview=%r",
-                    image_id, draft_id, error, len(draft.token_ids), draft.token_ids[-32:],
-                    _draft_preview(self.tokenizer, draft.token_ids),
-                )
+        drafts = [None] * num_drafts
+        draft_lengths = [0] * num_drafts
+        fallback_reasons = [""] * num_drafts
 
         async def build_continuation(draft_id, branch_id):
             draft, draft_elapsed = drafts[draft_id]
             prefix_ids = list(draft.token_ids)
             fallback = bool(fallback_reasons[draft_id])
+            continuation_cached_tokens = None
+            continuation_prompt_tokens = 0
             eos = self.tokenizer.eos_token_id
             eos_ids = set(eos if isinstance(eos, (list, tuple)) else [eos])
             terminated = fallback and bool(prefix_ids) and (
                 any(token in eos_ids for token in prefix_ids) or len(prefix_ids) >= response_length
             )
             if terminated and branch_id == 0:
-                # Keep the actual terminated sample exactly once. Copying it
-                # into both leaves would not be two independent samples.
+                # Keep the actual terminated sample exactly once.
                 full_ids = prefix_ids
                 logprobs = list(draft.log_probs) if draft.log_probs is not None else None
                 elapsed = draft_elapsed
@@ -241,9 +254,11 @@ class DraftImageAgent(SingleTurnAgentLoop):
                 suffix_params = {**sampling_params, "max_tokens": remaining, "ignore_eos": False}
                 suffix_params.pop("stop", None)
                 suffix_params.pop("include_stop_str_in_output", None)
+                continuation_prompt_tokens = len(prompt_ids) + len(prefix_ids)
                 suffix, suffix_elapsed = await generate(
-                    prompt_ids + prefix_ids, suffix_params, request_ids[draft_id], draft_id=draft_id, branch_id=branch_id
+                    prompt_ids + prefix_ids, suffix_params, affinity_id, draft_id=draft_id, branch_id=branch_id
                 )
+                continuation_cached_tokens = getattr(suffix, "num_cached_tokens", None)
                 if not suffix.token_ids:
                     raise DraftRolloutError("Continuation returned no tokens.")
                 # Fresh fallback completions are not revalidated as drafts,
@@ -273,22 +288,52 @@ class DraftImageAgent(SingleTurnAgentLoop):
                     "draft_token_count": draft_lengths[draft_id],
                     "draft_fallback": fallback,
                     "draft_fallback_reason": fallback_reasons[draft_id],
+                    "draft_cached_tokens": getattr(draft, "num_cached_tokens", None),
+                    "continuation_cached_tokens": continuation_cached_tokens,
+                    "continuation_prompt_tokens": continuation_prompt_tokens,
                 },
             )
 
         async def continue_draft(draft_id, branch_id):
             try:
                 return await build_continuation(draft_id, branch_id)
-            except BaseException:
+            except BaseException as error:
+                if not first_error:
+                    first_error.append(error)
                 logger.exception(
                     "Draft continuation failed: image_id=%s draft_id=%s branch_id=%s",
                     image_id, draft_id, branch_id,
                 )
                 raise
 
-        return await _gather_settled(
-            *(continue_draft(j, k) for j in range(NUM_DRAFTS) for k in range(NUM_BRANCHES))
+        async def run_draft(draft_id):
+            drafts[draft_id] = await generate(prompt_ids, draft_params, affinity_id, draft_id=draft_id)
+            # Cancellation/failure must drain submitted requests, not submit
+            # continuations after their image has already failed.
+            if first_error:
+                return []
+            draft, _ = drafts[draft_id]
+            try:
+                draft_lengths[draft_id] = validate_draft_prefix(self.tokenizer, draft.token_ids, response_length)
+            except DraftRolloutError as error:
+                # Fallback keeps exact sampled IDs and assigns no draft tokens.
+                fallback_reasons[draft_id] = str(error)
+                logger.warning(
+                    "Draft format fallback: image_id=%s draft_id=%s reason=%s token_count=%s token_tail=%s text_preview=%r",
+                    image_id, draft_id, error, len(draft.token_ids), draft.token_ids[-32:],
+                    _draft_preview(self.tokenizer, draft.token_ids),
+                )
+            # Only this draft is a dependency of its continuations. A slower
+            # sibling draft can continue decoding while these branches run.
+            return await _gather_settled(
+                *(continue_draft(draft_id, branch_id) for branch_id in range(num_continuations)),
+                first_error=first_error,
+            )
+
+        branches_by_draft = await _gather_settled(
+            *(run_draft(draft_id) for draft_id in range(num_drafts)), first_error=first_error,
         )
+        return [branch for branches in branches_by_draft for branch in branches]
 
 
 class DraftAgentLoopWorker(AgentLoopWorker):
@@ -341,9 +386,8 @@ class DraftAgentLoopManager(AgentLoopManager):
     def generate_sequences(self, prompts: DataProto) -> DataProto:
         if prompts.meta_info.get("validate", False) or not prompts.meta_info.get("draft_rollout", False):
             return super().generate_sequences(prompts)
-        if self.config.actor_rollout_ref.rollout.n != TRAJECTORIES_PER_IMAGE:
-            raise DraftRolloutError("Draft rollout requires rollout.n=4 (two drafts times two continuations).")
-        chunks = split_draft_input(prompts, len(self.agent_loop_workers))
+        rows_per_image = _rollout_group_size(self.config)
+        chunks = split_draft_input(prompts, len(self.agent_loop_workers), rows_per_image)
         self.wake_up()
         if self.reward_model_manager:
             self.reward_model_manager.wake_up()
@@ -359,7 +403,7 @@ class DraftAgentLoopManager(AgentLoopManager):
             outputs = self._align_output_prompt_length(outputs)
             output = DataProto.concat(outputs)
             if len(output) != len(prompts):
-                raise DraftRolloutError("Draft rollout did not return exactly four trajectories per image.")
+                raise DraftRolloutError(f"Draft rollout did not return {rows_per_image} trajectories per image.")
             metrics = [chunk.meta_info.pop("metrics") for chunk in outputs]
             timing = self._performance_metrics(metrics, output)
             output.meta_info = {"timing": timing, **outputs[0].meta_info}

@@ -46,6 +46,7 @@ from vllm.v1.executor.abstract import Executor
 
 from verl.single_controller.ray import RayClassWithInitArgs
 from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.internvl import INTERNVL_IMAGE_KWARGS, internvl_vllm_ids, is_internvl
 from verl.utils.vllm.vllm_fp8_utils import apply_vllm_fp8_patches
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput
@@ -254,7 +255,10 @@ class vLLMHttpServer:
         # 1. setup vllm serve cli args
         engine_kwargs = self.config.get("engine_kwargs", {}).get("vllm", {}) or {}
         engine_kwargs = {key: val for key, val in engine_kwargs.items() if val is not None}
-        if self.config.get("limit_images", None):  # support for multi-image data
+        if is_internvl(self.model_config.processor):
+            engine_kwargs["limit_mm_per_prompt"] = {"image": 1, "video": 0}
+            engine_kwargs["mm_processor_kwargs"] = dict(INTERNVL_IMAGE_KWARGS)
+        elif self.config.get("limit_images", None):  # support for multi-image data
             engine_kwargs["limit_mm_per_prompt"] = {"image": self.config.get("limit_images")}
         if self.config.cudagraph_capture_sizes:
             engine_kwargs["cuda_graph_sizes"] = self.config.cudagraph_capture_sizes
@@ -502,9 +506,20 @@ class vLLMHttpServer:
         sampling_params["logprobs"] = 0 if sampling_params.pop("logprobs", False) else None
         sampling_params.setdefault("repetition_penalty", self.config.get("repetition_penalty", 1.0))
         existing_bad_words = sampling_params.pop("bad_words", None) or []
-        sampling_params["bad_words"] = list(dict.fromkeys([*existing_bad_words, *VISION_SPECIAL_TOKENS]))
+        processor = self.model_config.processor
+        banned = [*existing_bad_words, *VISION_SPECIAL_TOKENS]
+        if is_internvl(processor):
+            if image_data is None or len(image_data) != 1 or video_data:
+                raise ValueError("InternVL rollout requires one image and no videos")
+            # Count the expanded context above, then collapse only for vLLM.
+            prompt_ids = internvl_vllm_ids(prompt_ids, processor)
+            banned.extend(
+                [processor.start_image_token, processor.image_token, processor.end_image_token, processor.video_token]
+            )
+        else:
+            prompt_ids = _qwen2_5_vl_dedup_image_tokens(prompt_ids, processor)
+        sampling_params["bad_words"] = list(dict.fromkeys(banned))
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
-        prompt_ids = _qwen2_5_vl_dedup_image_tokens(prompt_ids, self.model_config.processor)
         multi_modal_data = {}
         if image_data is not None:
             multi_modal_data["image"] = image_data
@@ -556,11 +571,20 @@ class vLLMHttpServer:
             stop_reason = finish_reason  # for more stop reason in the future
 
         return TokenOutput(
-            token_ids=token_ids, log_probs=log_probs, routed_experts=routed_experts, stop_reason=stop_reason
+            token_ids=token_ids,
+            log_probs=log_probs,
+            routed_experts=routed_experts,
+            stop_reason=stop_reason,
+            num_cached_tokens=getattr(final_res, "num_cached_tokens", None),
         )
 
     async def wake_up(self):
         if self.rollout_mode == RolloutMode.HYBRID:
+            if self.config.enable_prefix_caching:
+                # worker.wake_up also synchronizes actor weights. A reused
+                # prefix or vision embedding must never survive that update,
+                # including callers that keep the rollout engine resident.
+                await self.clear_kv_cache()
             # Call all workers to switch between trainer mode and rollout mode.
             await asyncio.gather(*[worker.wake_up.remote() for worker in self.workers])
         elif self.rollout_mode == RolloutMode.COLOCATED:
@@ -572,19 +596,31 @@ class vLLMHttpServer:
 
     async def sleep(self):
         if self.rollout_mode == RolloutMode.HYBRID:
-            if self.node_rank == 0:
-                await self.engine.reset_prefix_cache()
+            await self.clear_kv_cache()
             await asyncio.gather(*[worker.sleep.remote() for worker in self.workers])
         elif self.rollout_mode == RolloutMode.COLOCATED:
             if self.node_rank == 0:
-                await self.engine.reset_prefix_cache()
+                await self.clear_kv_cache()
                 await self.engine.sleep(level=1)
         elif self.rollout_mode == RolloutMode.STANDALONE:
             logger.info("skip sleep in standalone mode")
 
     async def clear_kv_cache(self):
         if self.node_rank == 0:
-            await self.engine.reset_prefix_cache()
+            reset = await self.engine.reset_prefix_cache()
+            if self.config.enable_prefix_caching:
+                if reset is not True:
+                    raise RuntimeError(
+                        "vLLM did not confirm prefix-cache reset; refusing a cache/weight lifecycle transition."
+                    )
+                # HYBRID calls GPUWorker.sleep directly, bypassing the
+                # EngineCore.sleep path that normally clears encoder outputs.
+                # The CPU multimodal preprocessing cache is weight-independent;
+                # only the scheduler/GPU encoder cache must be invalidated here.
+                reset_encoder = getattr(self.engine, "reset_encoder_cache", None)
+                if reset_encoder is None:
+                    raise RuntimeError("Prefix caching with weight updates requires vLLM.reset_encoder_cache().")
+                await reset_encoder()
 
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()

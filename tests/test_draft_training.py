@@ -278,6 +278,13 @@ class DraftTrainingTests(unittest.TestCase):
         batch.non_tensor_batch["draft_token_count"][:2] = 0
         batch.non_tensor_batch["draft_fallback"] = np.array([True, True, False, False], dtype=object)
         batch.non_tensor_batch["draft_fallback_reason"] = np.array(["early EOS", "early EOS", "", ""], dtype=object)
+        cache_fields = {
+            "draft_cached_tokens": [None, None, 0, 0],
+            "continuation_cached_tokens": [None, 0, 544, 544],
+            "continuation_prompt_tokens": [0, 350, 600, 600],
+        }
+        for key, values in cache_fields.items():
+            batch.non_tensor_batch[key] = np.array(values, dtype=object)
         with tempfile.TemporaryDirectory() as temporary:
             trainer._log_rollout_data(batch, {"task_reward": [1, 1, 0, 0]}, {}, temporary)
             rows = [json.loads(line) for line in (Path(temporary) / "21.jsonl").read_text().splitlines()]
@@ -287,6 +294,8 @@ class DraftTrainingTests(unittest.TestCase):
         self.assertEqual([r["draft_fallback"] for r in rows], [True, True, False, False])
         self.assertEqual([r["draft_fallback_reason"] for r in rows], ["early EOS", "early EOS", "", ""])
         self.assertTrue(all(r["request_id"] == "request" for r in rows))
+        for key, values in cache_fields.items():
+            self.assertEqual([r[key] for r in rows], values)
 
 
 class DraftLauncherTests(unittest.TestCase):
@@ -346,11 +355,13 @@ class DraftLauncherTests(unittest.TestCase):
     def test_smoke_reaches_first_draft_step_in_its_own_experiment(self):
         calls = self.invoke("--smoke")
         self.assertEqual(calls[-1]["full_error"], "1")
+        self.assertEqual(calls[-1]["cuda"], "2")
         overrides = dict(arg.split("=", 1) for arg in calls[-1]["args"] if "=" in arg)
+        self.assertEqual(overrides["trainer.n_gpus_per_node"], "1")
         self.assertEqual(overrides["trainer.total_training_steps"], "21")
         self.assertEqual(overrides["trainer.resume_mode"], "disable")
-        self.assertEqual(overrides["trainer.experiment_name"], "emoset_draft_grpo_2b_8k_warmup20_fallback_smoke")
-        self.assertEqual(overrides["actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu"], "8")
+        self.assertEqual(overrides["trainer.experiment_name"], "emoset_draft_grpo_2b_8k_warmup20_fallback_graph_apc_smoke")
+        self.assertEqual(overrides["actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu"], "16")
         self.assertEqual(overrides["data.train_batch_size"], "8")
         self.assertEqual(overrides["actor_rollout_ref.rollout.n"], "4")
         keys = [arg.split("=", 1)[0] for arg in calls[-1]["args"] if "=" in arg]

@@ -11,7 +11,8 @@ data:
   cache_dir: ${project_root}/outputs/emoset_grpo/cache/verl
   train_files: ["${data_dir}/train.parquet"]
   val_files: ["${data_dir}/val.parquet"]
-  train_batch_size: 8
+  # Images per training step; rollout.n expands each image into four answers.
+  train_batch_size: 32
   max_prompt_length: 1024
   # GRPO_PROMPT: step-by-step evidence analysis, then the boxed emotion label.
   max_response_length: 1024
@@ -36,8 +37,8 @@ actor_rollout_ref:
       attn_implementation: flash_attention_2
   actor:
     strategy: fsdp2
-    ppo_mini_batch_size: 8
-    ppo_micro_batch_size_per_gpu: 2
+    ppo_mini_batch_size: 32
+    ppo_micro_batch_size_per_gpu: 32
     ppo_epochs: 1
     use_dynamic_bsz: false
     ulysses_sequence_parallel_size: 1
@@ -86,7 +87,7 @@ actor_rollout_ref:
     max_model_len: 2048
     max_num_batched_tokens: 4096
     max_num_seqs: 32
-    log_prob_micro_batch_size_per_gpu: 2
+    log_prob_micro_batch_size_per_gpu: 32
     log_prob_use_dynamic_bsz: false
     calculate_log_probs: false
     engine_kwargs:
@@ -130,12 +131,14 @@ custom_reward_function:
 
 trainer:
   project_name: Draftout
-  experiment_name: emoset_grpo_2b_8k
+  # Keep checkpoints with different image batches in separate experiments.
+  experiment_name: emoset_grpo_2b_8k_bs${data.train_batch_size}
   logger: [console]
   nnodes: 1
-  n_gpus_per_node: 2
+  n_gpus_per_node: 1
+  # Single A100: 32 response micro batch x 4 accumulation / 4 rollouts = 32 images.
   use_legacy_worker_impl: enable
-  # 8,000 training images: 1,000 steps/epoch at the default effective batch.
+  # 8,000 training images: 250 steps/epoch, 500 steps over two epochs.
   total_epochs: 2
   val_before_train: true
   test_freq: 25

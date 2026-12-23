@@ -20,6 +20,7 @@ Single Process Actor
 import logging
 import os
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Optional
 
@@ -937,6 +938,14 @@ class DataParallelPPOActor(BasePPOActor):
         did_update = False
         for _ in range(self.config.ppo_epochs):
             for batch_idx, mini_batch in enumerate(mini_batches):
+                loss_config = self.config
+                group_token_count = None
+                if self.config.get("align_dp_microbatch_token_mean", False):
+                    # This rank owns one complete reference microbatch. Each local backward
+                    # contributes a partial token sum with the same denominator. FSDP then
+                    # averages the two rank gradients, weighting the reference groups equally.
+                    group_token_count = max(1, int(mini_batch.batch["response_mask"].sum().item()))
+                    loss_config = replace(self.config, global_batch_info={"batch_num_tokens": group_token_count})
                 if self.config.use_dynamic_bsz:
                     max_token_len = self.config.ppo_max_token_len_per_gpu * self.ulysses_sequence_parallel_size
                     micro_batches, _ = prepare_dynamic_batch(mini_batch, max_token_len=max_token_len)
@@ -968,7 +977,9 @@ class DataParallelPPOActor(BasePPOActor):
                             policy_fallback_mask.float().mean().detach().item()
                         )
 
-                    if self.config.use_dynamic_bsz:
+                    if group_token_count is not None:
+                        loss_scale_factor = 1.0
+                    elif self.config.use_dynamic_bsz:
                         loss_scale_factor = response_mask.shape[0] / self.config.ppo_mini_batch_size
                     else:
                         loss_scale_factor = 1 / self.gradient_accumulation
@@ -1138,7 +1149,7 @@ class DataParallelPPOActor(BasePPOActor):
                             advantages=advantages,
                             response_mask=response_mask,
                             loss_agg_mode=loss_agg_mode,
-                            config=self.config,
+                            config=loss_config,
                             rollout_is_weights=rollout_is_weights,
                         )
                         micro_batch_metrics.update(pg_metrics)
@@ -1159,8 +1170,13 @@ class DataParallelPPOActor(BasePPOActor):
 
                     policy_loss = pg_loss
                     if calculate_entropy and entropy is not None:
-                        entropy_agg = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
-                        micro_batch_metrics["actor/entropy"] = entropy_agg.detach().item()
+                        entropy_agg = agg_loss(
+                            loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode,
+                            batch_num_tokens=group_token_count,
+                        )
+                        # The logger averages these entries; aligned entries are partial group sums.
+                        metric_scale = len(micro_batches) if group_token_count is not None else 1
+                        micro_batch_metrics["actor/entropy"] = entropy_agg.detach().item() * metric_scale
                         if entropy_coeff != 0:
                             policy_loss -= entropy_agg * entropy_coeff
 
@@ -1170,17 +1186,16 @@ class DataParallelPPOActor(BasePPOActor):
                         kld = kl_penalty(
                             logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type
                         )
-                        kl_loss = agg_loss(loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+                        kl_loss = agg_loss(
+                            loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode,
+                            batch_num_tokens=group_token_count,
+                        )
 
                         policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
                         metrics["actor/kl_loss"] += kl_loss.detach().item() * loss_scale_factor
                         micro_batch_metrics["actor/kl_coef"] = self.config.kl_loss_coef
 
-                    if self.config.use_dynamic_bsz:
-                        # relative to the dynamic bsz
-                        loss = policy_loss * loss_scale_factor
-                    else:
-                        loss = policy_loss * loss_scale_factor
+                    loss = policy_loss * loss_scale_factor
                     backward_start = time.perf_counter()
                     if self.scaler is not None:
                         self.scaler.scale(loss).backward()

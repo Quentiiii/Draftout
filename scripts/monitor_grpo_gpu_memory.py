@@ -83,6 +83,7 @@ def main():
     parser.add_argument("--driver-pid", type=int, required=True)
     parser.add_argument("--ray-session", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--gpus", type=int, nargs="+", help="Physical GPU indices; defaults to all GPUs")
     parser.add_argument("--interval", type=float, default=0.2)
     parser.add_argument("--tail-seconds", type=float, default=30)
     args = parser.parse_args()
@@ -96,12 +97,18 @@ def main():
     if summary_path.exists():
         raise SystemExit("Output already contains a monitor summary; use a new directory.")
     nvml.nvmlInit()
-    handles = [nvml.nvmlDeviceGetHandleByIndex(i) for i in range(nvml.nvmlDeviceGetCount())]
+    gpu_count = nvml.nvmlDeviceGetCount()
+    indices = list(dict.fromkeys(args.gpus)) if args.gpus is not None else list(range(gpu_count))
+    if any(i < 0 or i >= gpu_count for i in indices):
+        nvml.nvmlShutdown()
+        parser.error(f"GPU indices must be between 0 and {gpu_count - 1}")
+    handles = [nvml.nvmlDeviceGetHandleByIndex(i) for i in indices]
     metadata = [{"index": i, "uuid": nvml.nvmlDeviceGetUUID(handle)}
-                for i, handle in enumerate(handles)]
+                for i, handle in zip(indices, handles)]
     summary = {"status": "monitoring", "monitor_pid": os.getpid(),
                "driver": original_driver, "ray_session": args.ray_session,
                "started_at": timestamp(), "sampling_interval_seconds": args.interval,
+               "gpu_indices": indices,
                "process_sampling_interval_seconds": 1.0, "sample_count": 0,
                "last_completed_step": None, "peaks": {}, "process_peaks": {},
                "notes": "Sampled whole-device usage, including other processes; brief spikes between samples may be missed."}

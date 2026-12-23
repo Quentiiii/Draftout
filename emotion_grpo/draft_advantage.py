@@ -1,4 +1,4 @@
-"""Two-stage, unnormalized advantages for 2 x 2 emotion draft rollouts.
+"""Two-stage, unnormalized advantages for 2 drafts with 2 or 4 continuations each.
 
 The Ray trainer normally supplies the complete rollout batch on its driver, so
 ``global_batch=True`` is the default. A sharded caller can opt into collective
@@ -15,12 +15,15 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from emotion_grpo.draft_shape import draft_group_size
+
 
 @torch.no_grad()
 def compute_draft_advantages(rewards: torch.Tensor, shrink: Any) -> dict[str, torch.Tensor]:
     """Apply the specified segment formulas in BF16, without normalization."""
-    if rewards.ndim != 3 or tuple(rewards.shape[1:]) != (2, 2) or rewards.shape[0] == 0:
-        raise ValueError("rewards must have shape [B, 2, 2] with B > 0")
+    if rewards.ndim != 3 or rewards.shape[0] == 0:
+        raise ValueError("rewards must have shape [images, drafts, continuations] with at least one image")
+    draft_group_size(*rewards.shape[1:])
     rewards = rewards.detach().to(dtype=torch.bfloat16)
     shrink = torch.as_tensor(shrink, dtype=torch.bfloat16, device=rewards.device).detach()
     if shrink.numel() != 1 or not torch.isfinite(shrink).all() or not (0 <= shrink.item() <= 1):
@@ -62,10 +65,9 @@ class DraftAdvantageEstimator:
     def __init__(self, config: Mapping | None = None):
         config = {} if config is None else config
         self.config = {key: config.get(key, default) for key, default in self.DEFAULTS.items()}
+        draft_group_size(self.config["num_drafts"], self.config["num_continuations_per_draft"])
         for key in ("num_drafts", "num_continuations_per_draft"):
-            if self.config[key] != 2:
-                raise ValueError(f"This estimator requires {key}=2")
-            self.config[key] = 2
+            self.config[key] = int(self.config[key])
         for key in ("ema_beta", "shrink_min", "eps"):
             self.config[key] = float(self.config[key])
             if not math.isfinite(self.config[key]):
@@ -109,8 +111,7 @@ class DraftAdvantageEstimator:
         self.ema_ms_b, self.ema_ms_w = new_values
         self.num_updates = count
 
-    @staticmethod
-    def _image_group_rows(batch, responses: torch.Tensor, response_mask: torch.Tensor) -> list[list[list[int]]]:
+    def _image_group_rows(self, batch, responses: torch.Tensor, response_mask: torch.Tensor) -> list[list[list[int]]]:
         """Recover complete image groups by IDs, independently of the batch row order."""
         metadata = batch.non_tensor_batch
         keys = ("image_id", "draft_id", "branch_id", "draft_token_count")
@@ -138,16 +139,22 @@ class DraftAdvantageEstimator:
                 raise ValueError("draft_token_count must be nonnegative and leave a nonempty suffix in every response")
             counts.append(count)
         image_groups = []
+        draft_count = self.config["num_drafts"]
+        branch_count = self.config["num_continuations_per_draft"]
         for image_id, drafts in images.items():
-            if len(drafts) != 2 or any(len(branches) != 2 for branches in drafts.values()):
-                raise ValueError(f"Image {image_id!r} must have exactly 2 drafts and 2 branches per draft")
+            if len(drafts) != draft_count or any(len(branches) != branch_count for branches in drafts.values()):
+                raise ValueError(
+                    f"Image {image_id!r} must have exactly {draft_count} drafts and {branch_count} branches per draft"
+                )
             image_group = []
             for branches in drafts.values():
                 rows = list(branches.values())
-                first, second = rows
+                first = rows[0]
                 prefix_size = counts[first]
-                if counts[second] != prefix_size or not torch.equal(
-                    responses[first, :prefix_size], responses[second, :prefix_size]
+                first_prefix = responses[first, :prefix_size]
+                if any(
+                    counts[row] != prefix_size or not torch.equal(first_prefix, responses[row, :prefix_size])
+                    for row in rows[1:]
                 ):
                     raise ValueError(f"Branches for image {image_id!r} must share an identical draft prefix")
                 image_group.append(rows)
@@ -214,13 +221,16 @@ class DraftAdvantageEstimator:
             if not dist.is_available() or not dist.is_initialized():
                 raise RuntimeError("global_batch=False requires an initialized torch.distributed process group")
             dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=process_group)
-            # Count fallback draft groups once, rather than their two branches.
+            # Count each fallback draft group once across all branches.
             # Integer counts remain exact even for large or unequal rank shards.
             dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=process_group)
         image_count, fallback_draft_count = counts.unbind()
         denominator = image_count.to(dtype=torch.bfloat16)
-        ms_b = 2 * totals[0] / denominator
-        ms_w = totals[1] / (2 * denominator)
+        _, draft_count, branch_count = rewards.shape
+        # Balanced ANOVA: each draft mean represents branch_count observations.
+        # Pool the within-image sums with D-1 and D*(K-1) degrees of freedom per image.
+        ms_b = branch_count * totals[0] / ((draft_count - 1) * denominator)
+        ms_w = totals[1] / (draft_count * (branch_count - 1) * denominator)
         beta = self.config["ema_beta"]
         ema_ms_b = beta * self.ema_ms_b.to(responses.device) + (1 - beta) * ms_b
         ema_ms_w = beta * self.ema_ms_w.to(responses.device) + (1 - beta) * ms_w
@@ -246,16 +256,16 @@ class DraftAdvantageEstimator:
         tensors["advantages"] = advantages
         tensors["returns"] = advantages.clone()
         metrics = {
-            "draft/reward_mean": float((totals[2] / (4 * denominator)).item()),
+            "draft/reward_mean": float((totals[2] / (draft_count * branch_count * denominator)).item()),
             "draft/MS_B": float(ms_b.item()),
             "draft/MS_W": float(ms_w.item()),
             "draft/s": float(shrink.item()),
-            "draft/mean_abs_draft_adv": float((absolute_sums[0] / (2 * denominator)).item()),
-            "draft/mean_abs_suffix_adv": float((absolute_sums[1] / (4 * denominator)).item()),
+            "draft/mean_abs_draft_adv": float((absolute_sums[0] / (draft_count * denominator)).item()),
+            "draft/mean_abs_suffix_adv": float((absolute_sums[1] / (draft_count * branch_count * denominator)).item()),
             "draft/ema_ms_b": float(ema_ms_b.item()),
             "draft/ema_ms_w": float(ema_ms_w.item()),
             "draft/num_images": int(image_count.item()),
             "draft/fallback_draft_count": int(fallback_draft_count.item()),
-            "draft/fallback_draft_fraction": fallback_draft_count.item() / (2 * image_count.item()),
+            "draft/fallback_draft_fraction": fallback_draft_count.item() / (draft_count * image_count.item()),
         }
         return batch, metrics

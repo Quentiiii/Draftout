@@ -1,4 +1,4 @@
-"""Zero-shot Qwen3.5 inference on local EmoSet, Emotion6 and EMO8 images."""
+"""Qwen3.5 inference on local EmoSet, Emotion6 and EMO8 images."""
 
 import argparse
 import hashlib
@@ -12,9 +12,9 @@ from pathlib import Path
 from .data import LABELS, Sample, load_emo8, load_emotion6, load_emoset
 from .metrics import (
     classification_metrics, parse_angles_prediction, parse_angles_response,
-    parse_draft_prediction, parse_draft_response, parse_prediction,
+    parse_boxed_prediction, parse_draft_prediction, parse_draft_response, parse_prediction,
 )
-from .prompts import DEEPSEEK_EMOTION_PROMPT, EMOTION_ANALYSIS_DRAFT_PROMPT
+from .prompts import DEEPSEEK_EMOTION_PROMPT, EMOR3_PROMPT, EMOTION_ANALYSIS_DRAFT_PROMPT, GRPO_PROMPT
 from .sampling import PresencePenaltyLogitsProcessor, batch_seed, build_decoding_config
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -149,17 +149,28 @@ class QwenPredictor:
         from PIL import Image, ImageOps
 
         # The template contains a placeholder, never a path, filename or answer.
+        # Training expands "<image>\n" into an image followed by this newline.
+        prompt_text = "\n" + prompt if self.args.prompt_style in ("grpo", "draft_grpo", "emor3") else prompt
         messages = [{"role": "user", "content": [
             {"type": "image"},
-            {"type": "text", "text": prompt},
+            {"type": "text", "text": prompt_text},
         ]}]
         text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
                                                   enable_thinking=False)
         images = []
         try:
             for sample in samples:
-                with Image.open(sample.image_path) as source:
-                    images.append(ImageOps.exif_transpose(source).convert("RGB"))
+                if self.args.prompt_style in ("grpo", "draft_grpo", "emor3"):
+                    from qwen_vl_utils import fetch_image
+
+                    images.append(fetch_image({
+                        "image": str(sample.image_path),
+                        "min_pixels": self.args.min_pixels,
+                        "max_pixels": self.args.max_pixels,
+                    }, image_patch_size=16))
+                else:
+                    with Image.open(sample.image_path) as source:
+                        images.append(ImageOps.exif_transpose(source).convert("RGB"))
             inputs = self.processor(
                 text=[text] * len(samples),
                 images=images,
@@ -194,9 +205,14 @@ def prepare_run(args: argparse.Namespace, dataset: str, samples: list[Sample], s
     config_path = directory / "config.json"
     predictions_path = directory / "predictions.jsonl"
     decoding = build_decoding_config(args)
-    angles = getattr(args, "prompt_style", "draft") == "angles"
+    prompt_style = getattr(args, "prompt_style", "draft")
+    angles = prompt_style == "angles"
+    grpo = prompt_style == "grpo"
+    draft_grpo = prompt_style == "draft_grpo"
+    emor3 = prompt_style == "emor3"
     config = {
-        "format_version": 4 if angles else (3 if len(decoding) > 1 else 2),
+        "format_version": (7 if emor3 else 6 if draft_grpo else 5 if grpo else 4 if angles
+                           else 3 if len(decoding) > 1 else 2),
         "dataset": dataset,
         "split": split,
         "num_samples": len(samples),
@@ -205,7 +221,12 @@ def prepare_run(args: argparse.Namespace, dataset: str, samples: list[Sample], s
         "prompt": prompt,
         "labels": list(LABELS[dataset]),
         "enable_thinking": False,
-        "response_format": "angles_then_analysis_then_boxed_label" if angles else "draft_then_boxed_label",
+        "response_format": (
+            "emor3_steps_then_single_boxed_label" if emor3 else
+            "draft_angles_then_analysis_then_single_boxed_label" if draft_grpo else
+            "reasoning_then_single_boxed_label" if grpo else
+            "angles_then_analysis_then_boxed_label" if angles else "draft_then_boxed_label"
+        ),
         **decoding,
         "max_new_tokens": args.max_new_tokens,
         "min_pixels": args.min_pixels,
@@ -214,8 +235,13 @@ def prepare_run(args: argparse.Namespace, dataset: str, samples: list[Sample], s
         "device": args.device,
         "batch_size": args.batch_size,
     }
-    if angles:
-        config["prompt_style"] = "angles"
+    if angles or grpo or draft_grpo or emor3:
+        config["prompt_style"] = prompt_style
+    if getattr(args, "backend", "transformers") != "transformers":
+        from .vllm_predictor import engine_settings
+
+        config["backend"] = args.backend
+        config["vllm_engine"] = engine_settings(args)
     if getattr(args, "num_shards", 1) > 1:
         config.update(num_shards=args.num_shards, shard_index=getattr(args, "shard_index", 0))
     if not args.resume:
@@ -226,7 +252,7 @@ def prepare_run(args: argparse.Namespace, dataset: str, samples: list[Sample], s
     elif config_path.exists():
         old = json.loads(config_path.read_text(encoding="utf-8"))
         if old != config:
-            differences = [key for key in config if old.get(key) != config[key]]
+            differences = [key for key in sorted(old.keys() | config.keys()) if old.get(key) != config.get(key)]
             raise ValueError(
                 f"Cannot resume with changed settings/data: {differences}. "
                 "Remove --resume to start over, or use a new --output-dir."
@@ -240,7 +266,10 @@ def prepare_run(args: argparse.Namespace, dataset: str, samples: list[Sample], s
         write_json(config_path, config)
     records = read_predictions(
         predictions_path, samples, LABELS[dataset],
-        prediction_parser=parse_angles_prediction if angles else parse_draft_prediction,
+        prediction_parser=(
+            parse_boxed_prediction if grpo or draft_grpo or emor3
+            else parse_angles_prediction if angles else parse_draft_prediction
+        ),
     ) if args.resume else []
     seen = {record["sample_id"] for record in records}
     return {"directory": directory, "records": records, "pending": [s for s in samples if s.sample_id not in seen]}
@@ -255,14 +284,16 @@ def argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--emotion6-test-list", type=Path, help="Optional list of paths like anger/1.jpg")
     parser.add_argument(
-        "--prompt-style", choices=("draft", "angles"), default="draft",
-        help="draft: explanation inside draft; angles: draft outline, separate analysis, then boxed answer",
+        "--prompt-style", choices=("draft", "angles", "grpo", "draft_grpo", "emor3"), default="draft",
+        help="draft: explanation in tags; angles: strict outline/analysis format; grpo/draft_grpo/emor3: training prompt scored by one boxed answer",
     )
     parser.add_argument(
         "--output-dir", type=Path, default=PROJECT_ROOT / "outputs" / "qwen35_emotion",
         help="Output directory; selected dataset results are overwritten unless --resume is used",
     )
     parser.add_argument("--device", default="auto", help="auto selects one GPU if available; also cpu or cuda:N")
+    parser.add_argument("--backend", choices=("transformers", "vllm"), default="transformers",
+                        help="Local model inference engine")
     parser.add_argument("--dtype", choices=["auto", "bfloat16", "float16", "float32"], default="bfloat16")
     parser.add_argument(
         "--batch-size", "--batch_size", type=int, default=1, help="Number of images per generation batch"
@@ -315,7 +346,13 @@ def main(argv: list[str] | None = None) -> int:
     args.output_dir = args.output_dir.expanduser().resolve()
     if not args.model.is_dir():
         parser.error(f"Model directory does not exist: {args.model}")
-    template = EMOTION_ANALYSIS_DRAFT_PROMPT if args.prompt_style == "angles" else DEEPSEEK_EMOTION_PROMPT
+    template = {
+        "draft": DEEPSEEK_EMOTION_PROMPT,
+        "angles": EMOTION_ANALYSIS_DRAFT_PROMPT,
+        "grpo": GRPO_PROMPT,
+        "draft_grpo": EMOTION_ANALYSIS_DRAFT_PROMPT,
+        "emor3": EMOR3_PROMPT,
+    }[args.prompt_style]
     prompts = {
         dataset: template.format(labels=", ".join(LABELS[dataset]))
         for dataset in args.datasets
@@ -353,7 +390,14 @@ def main(argv: list[str] | None = None) -> int:
         name: prepare_run(args, name, samples, split, prompts[name])
         for name, (samples, split) in datasets.items()
     }
-    predictor = QwenPredictor(args) if any(run["pending"] for run in runs.values()) else None
+    predictor = None
+    if any(run["pending"] for run in runs.values()):
+        if args.backend == "vllm":
+            from .vllm_predictor import VLLMPredictor
+
+            predictor = VLLMPredictor(args)
+        else:
+            predictor = QwenPredictor(args)
     summary = {}
     for dataset, run in runs.items():
         samples, split = datasets[dataset]
@@ -382,11 +426,22 @@ def main(argv: list[str] | None = None) -> int:
                 raw_outputs = predictor.predict(batch, prompt=prompts[dataset])
                 if len(raw_outputs) != len(batch):
                     raise RuntimeError("The model did not return exactly one answer per image")
+                generation_metadata = getattr(predictor, "last_generation_metadata", None)
+                if isinstance(generation_metadata, list) and len(generation_metadata) != len(batch):
+                    raise RuntimeError("The model did not return one metadata record per image")
                 added = 0
-                for sample, raw in zip(batch, raw_outputs, strict=True):
+                for output_index, (sample, raw) in enumerate(zip(batch, raw_outputs, strict=True)):
                     if sample.sample_id in seen:
                         continue
-                    if args.prompt_style == "angles":
+                    if args.prompt_style in ("grpo", "emor3"):
+                        # EMO-R3's step tags are prompted but add no scoring gate.
+                        draft, prediction = None, parse_boxed_prediction(raw, labels)
+                    elif args.prompt_style == "draft_grpo":
+                        # Format diagnostics never impose the warmup's extra
+                        # draft/analysis gate on the final Draft GRPO reward.
+                        draft, analysis, _ = parse_angles_response(raw, labels)
+                        prediction = parse_boxed_prediction(raw, labels)
+                    elif args.prompt_style == "angles":
                         draft, analysis, prediction = parse_angles_response(raw, labels)
                     else:
                         draft, prediction = parse_draft_response(raw, labels)
@@ -394,8 +449,11 @@ def main(argv: list[str] | None = None) -> int:
                               "image_path": str(sample.image_path), "label": sample.label,
                               "prediction": prediction, "draft": draft, "raw_output": raw,
                               "correct": prediction == sample.label}
-                    if args.prompt_style == "angles":
+                    if args.prompt_style in ("angles", "draft_grpo"):
                         record["analysis"] = analysis
+                    if isinstance(generation_metadata, list):
+                        details = generation_metadata[output_index]
+                        record.update({key: details[key] for key in ("generated_tokens", "finish_reason") if key in details})
                     handle.write(json.dumps(record, ensure_ascii=False) + "\n")
                     records.append(record)
                     seen.add(sample.sample_id)

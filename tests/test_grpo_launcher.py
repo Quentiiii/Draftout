@@ -86,10 +86,10 @@ class GrpoLauncherTests(unittest.TestCase):
         self.assertEqual(int(overrides["data.train_batch_size"]) * rollout_n, responses)
         self.assertEqual(8000 % prompts, 0)
 
-    def test_defaults_use_batch8_accumulation2_with_same_effective_batch(self):
+    def test_defaults_use_single_gpu_batch16_accumulation2_for_8_images_per_step(self):
         result, calls = self.run_launcher()
         overrides = self.training_overrides(result, calls)
-        self.assert_batch_shape(overrides, batch=8, accumulation=2, gpu_count=2)
+        self.assert_batch_shape(overrides, batch=16, accumulation=2, gpu_count=1)
         self.assertTrue(overrides["actor_rollout_ref.model.path"].endswith("/model with spaces"))
         self.assertTrue(overrides["data_dir"].endswith("/data with spaces"))
 
@@ -137,7 +137,7 @@ class GrpoLauncherTests(unittest.TestCase):
             "trainer.experiment_name=trial with spaces",
         )
         overrides = self.training_overrides(result, calls)
-        self.assert_batch_shape(overrides, batch=8, accumulation=2, gpu_count=2)
+        self.assert_batch_shape(overrides, batch=16, accumulation=2, gpu_count=1)
         self.assertEqual(overrides["actor_rollout_ref.actor.optim.lr"], "5e-7")
         self.assertEqual(overrides["trainer.total_epochs"], "3")
         self.assertEqual(overrides["trainer.experiment_name"], "trial with spaces")
@@ -145,23 +145,23 @@ class GrpoLauncherTests(unittest.TestCase):
     def test_default_smoke_keeps_training_batch_settings(self):
         result, calls = self.run_launcher("--smoke")
         overrides = self.training_overrides(result, calls)
-        self.assert_batch_shape(overrides, batch=8, accumulation=2, gpu_count=2)
+        self.assert_batch_shape(overrides, batch=16, accumulation=2, gpu_count=1)
         self.assertEqual(overrides["data.train_batch_size"], "8")
         self.assertEqual(overrides["trainer.total_training_steps"], "1")
         self.assertEqual(overrides["trainer.val_before_train"], "false")
         self.assertEqual(overrides["trainer.resume_mode"], "disable")
-        self.assertEqual(overrides["trainer.experiment_name"], "emoset_grpo_2b_8k_smoke")
+        self.assertEqual(overrides["trainer.experiment_name"], "emoset_grpo_2b_8k_bs16_smoke")
 
     def test_check_and_smoke_modes_keep_batch_controls(self):
         for mode in ("--check", "--smoke"):
             with self.subTest(mode=mode):
                 result, calls = self.run_launcher(mode, BATCH_SIZE="8", GRADIENT_ACCUMULATION_STEPS="4")
                 overrides = self.training_overrides(result, calls)
-                self.assert_batch_shape(overrides, batch=8, accumulation=4, gpu_count=2)
+                self.assert_batch_shape(overrides, batch=8, accumulation=4, gpu_count=1)
                 if mode == "--check":
                     self.assertEqual(overrides["dry_run"], "true")
                 else:
-                    self.assertEqual(overrides["trainer.experiment_name"], "emoset_grpo_2b_8k_smoke")
+                    self.assertEqual(overrides["trainer.experiment_name"], "emoset_grpo_2b_8k_bs8_smoke")
                     self.assertEqual(overrides["trainer.resume_mode"], "disable")
                     self.assertEqual(overrides["trainer.total_training_steps"], "1")
                     self.assertEqual(overrides["trainer.val_before_train"], "false")
@@ -191,7 +191,7 @@ class GrpoLauncherTests(unittest.TestCase):
         for environment in (
             {"BATCH_SIZE": "1", "GRADIENT_ACCUMULATION_STEPS": "1"},
             {"BATCH_SIZE": "3", "GRADIENT_ACCUMULATION_STEPS": "2"},
-            {"BATCH_SIZE": "16", "GRADIENT_ACCUMULATION_STEPS": "16"},
+            {"BATCH_SIZE": "16", "GRADIENT_ACCUMULATION_STEPS": "32"},
             {"BATCH_SIZE": "4611686018427387920"},
         ):
             with self.subTest(environment=environment):

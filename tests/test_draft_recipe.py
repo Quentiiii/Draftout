@@ -11,7 +11,7 @@ from omegaconf import OmegaConf
 
 from emotion_eval.data import LABELS
 from emotion_grpo.reward import compute_score, compute_draft_score
-from emotion_grpo.train import check_checkpoint_prompt, check_config, prompt_contract
+from emotion_grpo.train import check_checkpoint_prompt, check_config, prompt_contract, rollout_execution_summary
 
 
 DRAFT_SETTINGS = {
@@ -132,7 +132,10 @@ class DraftResumeContractTests(unittest.TestCase):
     def test_draft_resume_requires_matching_method_and_ema_settings(self):
         self.write_checkpoint()
         self.assertEqual(check_checkpoint_prompt(self.config), prompt_contract(self.config))
-        for key, value in (("ema_beta", 0.8), ("shrink_min", 0.2), ("eps", 1.0e-5), ("warmup_steps", 10)):
+        for key, value in (
+            ("num_continuations_per_draft", 4), ("ema_beta", 0.8), ("shrink_min", 0.2),
+            ("eps", 1.0e-5), ("warmup_steps", 10),
+        ):
             changed = copy.deepcopy(self.config)
             changed.draft_grpo[key] = value
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "does not match"):
@@ -186,6 +189,7 @@ class DraftRecipeConfigTests(unittest.TestCase):
         config_dir = Path(__file__).resolve().parents[1] / "verl" / "trainer" / "config"
         with initialize_config_dir(config_dir=str(config_dir), version_base=None):
             cls.base = compose(config_name="emoset_grpo")
+            cls.optimized = compose(config_name="emoset_draft_grpo")
         cls.draft = copy.deepcopy(cls.base)
         OmegaConf.update(cls.draft, "draft_grpo", DRAFT_SETTINGS, force_add=True)
         cls.draft.algorithm.adv_estimator = "draft_grpo"
@@ -201,6 +205,41 @@ class DraftRecipeConfigTests(unittest.TestCase):
         check_config(self.draft)
         self.assertEqual(self.draft.actor_rollout_ref.actor, self.base.actor_rollout_ref.actor)
         self.assertEqual(self.draft.data, self.base.data)
+
+    def test_two_drafts_with_four_continuations_require_eight_training_rollouts(self):
+        config = copy.deepcopy(self.optimized)
+        config.draft_grpo.num_continuations_per_draft = 4
+        with self.assertRaisesRegex(ValueError, "rollout.n=8"):
+            check_config(config)
+        config.actor_rollout_ref.rollout.n = 8
+        check_config(config)
+        self.assertEqual(config.actor_rollout_ref.rollout.val_kwargs.n, 1)
+
+    def test_optimized_draft_changes_execution_not_algorithm(self):
+        check_config(self.optimized)
+        self.assertEqual(self.optimized.actor_rollout_ref.actor, self.base.actor_rollout_ref.actor)
+        self.assertEqual(self.optimized.draft_grpo, self.draft.draft_grpo)
+        self.assertEqual(prompt_contract(self.optimized), prompt_contract(self.draft))
+        self.assertNotEqual(self.optimized.trainer.experiment_name, "emoset_draft_grpo_2b_8k_warmup20_fallback")
+        report = rollout_execution_summary(self.optimized)
+        self.assertFalse(report["enforce_eager"])
+        self.assertEqual(report["cudagraph_mode"], "FULL_DECODE_ONLY")
+        self.assertTrue(report["enable_prefix_caching"])
+        self.assertEqual(report["mamba_cache_mode"], "align")
+        self.assertTrue(self.base.actor_rollout_ref.rollout.enforce_eager)
+        self.assertFalse(self.base.actor_rollout_ref.rollout.enable_prefix_caching)
+
+    def test_unsupported_qwen35_cache_settings_fail_before_worker_start(self):
+        for key, value in (
+            ("actor_rollout_ref.rollout.engine_kwargs.vllm.mamba_cache_mode", "all"),
+            ("actor_rollout_ref.rollout.engine_kwargs.vllm.mamba_cache_mode", "none"),
+            ("actor_rollout_ref.rollout.enable_chunked_prefill", False),
+            ("actor_rollout_ref.rollout.engine_kwargs.vllm.disable_chunked_mm_input", True),
+        ):
+            config = copy.deepcopy(self.optimized)
+            OmegaConf.update(config, key, value)
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                check_config(config)
 
     def test_incompatible_draft_configs_fail_before_workers_are_created(self):
         changes = (

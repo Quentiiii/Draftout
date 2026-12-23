@@ -1,0 +1,9 @@
+defaults:
+  - emoset_draft_grpo
+  - _self_
+
+draft_grpo:
+  opsd_alpha: 0.05
+
+trainer:
+  experiment_name: emoset_draft_grpo_2b_8k_module2_alpha${draft_grpo.opsd_alpha}

@@ -360,9 +360,12 @@ bash scripts/run_deepseek_emoset.sh \
 
 ## EmoSet 8k 纯 GRPO 训练
 
-入口是 `scripts/run_emoset_grpo.sh`，使用 `vision-opd`、本仓库 `verl` 和原版
+入口是 `scripts/run_emoset_grpo.sh`，使用 `draftout`、本仓库 `verl` 和原版
 `/data/xiyan.zhao/work/model/Qwen3.5-2B`。当前实验为
-`emoset_grpo_2b_8k`，总共 **2 epochs**；默认恢复该实验最新 checkpoint。
+`emoset_grpo_2b_8k_bs32`，每步 **32 张图片**，总共 **2 epochs / 500 steps**；默认恢复该实验最新 checkpoint。
+实验名末尾的图片 batch 随 `data.train_batch_size` 自动变化，调整 batch 后使用对应的独立目录。
+脚本自动激活 `draftout` 并加载当前 R535 驱动所需的 CUDA 兼容库；使用环境内已安装的 FlashAttention 2。
+默认只使用物理 **GPU 2**（A100 80GB），进程内部显示为 `cuda:0`。
 普通 GRPO 与下方 Draft GRPO 使用相同的 8,000 张训练样本，但提示词与数据目录分别保存，各自训练 2 epochs。
 实验使用新的独立目录；没有 checkpoint 时从原版模型开始。
 
@@ -403,31 +406,31 @@ bash scripts/run_emoset_grpo.sh --prepare-only
 
 # 按单卡 GPU 2 的批次配置进行 CPU 预检
 # --check 在计算批次后隐藏所有 GPU，仅检查数据、处理器、配置和奖励
-CUDA_VISIBLE_DEVICES=2 GRADIENT_ACCUMULATION_STEPS=4 \
-  bash scripts/run_emoset_grpo.sh --check
+bash scripts/run_emoset_grpo.sh --check
 
-# GPU 2 单卡训练：每步 8 张图 / 32 条回答，2 epochs = 2,000 steps
-CUDA_VISIBLE_DEVICES=2 GRADIENT_ACCUMULATION_STEPS=4 \
-  bash scripts/run_emoset_grpo.sh
+# GPU 2 单卡训练：每步 32 张图 / 128 条回答，2 epochs = 500 steps
+bash scripts/run_emoset_grpo.sh
 
-# 或使用两张卡：单卡 micro batch 8，梯度累积 2 次，每步仍为 8 张图
-CUDA_VISIBLE_DEVICES=2,3 bash scripts/run_emoset_grpo.sh
+# 或使用两张卡：单卡 micro batch 32，梯度累积 2 次，每步仍为 32 张图
+CUDA_VISIBLE_DEVICES=2,3 GRADIENT_ACCUMULATION_STEPS=2 bash scripts/run_emoset_grpo.sh
 ```
 
-脚本默认卡号是 `2,3`；执行时显式设置 `CUDA_VISIBLE_DEVICES` 即可选择训练卡。
+脚本默认卡号是 `2`；执行时显式设置 `CUDA_VISIBLE_DEVICES` 即可选择训练卡。
 单卡和双卡命令是可选方案，不要同时写入同一个实验目录。
 如需后台运行，可执行以下命令并用 `tail -f` 查看日志：
 
 ```bash
 mkdir -p outputs/emoset_grpo/logs
-nohup env CUDA_VISIBLE_DEVICES=2,3 \
+nohup env CUDA_VISIBLE_DEVICES=2 \
   bash scripts/run_emoset_grpo.sh \
   > outputs/emoset_grpo/logs/grpo_2b.log 2>&1 &
 tail -f outputs/emoset_grpo/logs/grpo_2b.log
 ```
 
 默认 checkpoint 目录是
-`outputs/emoset_grpo/checkpoints/emoset_grpo_2b_8k/`。
+`outputs/emoset_grpo/checkpoints/emoset_grpo_2b_8k_bs32/`。
+不同图片 batch 的 checkpoint 记录了不同的数据游标、步数和优化器调度；
+脚本按实际图片 batch 区分实验目录，避免自动混用进度。
 每 25 steps 验证并保存，最多保留两份 actor checkpoint；同时保存训练配置、
 验证输出以及 `prompt_contract.json`。恢复时校验 prompt 和奖励规则，拒绝旧 prompt
 或缺少契约的 checkpoint。中断后以相同模型、数据、GPU 数和 batch 设置重新执行同一命令即可。
@@ -435,24 +438,31 @@ tail -f outputs/emoset_grpo/logs/grpo_2b.log
 
 ```bash
 # 修改训练总轮数或学习率
-CUDA_VISIBLE_DEVICES=2,3 bash scripts/run_emoset_grpo.sh \
+bash scripts/run_emoset_grpo.sh \
   trainer.total_epochs=2 actor_rollout_ref.actor.optim.lr=5e-7
 
 # 另一份全新实验
-CUDA_VISIBLE_DEVICES=2,3 bash scripts/run_emoset_grpo.sh \
-  trainer.resume_mode=disable trainer.experiment_name=emoset_grpo_2b_8k_run2
+bash scripts/run_emoset_grpo.sh \
+  trainer.resume_mode=disable trainer.experiment_name=emoset_grpo_2b_8k_bs32_run2
 
 # 可选的真实 GPU 单步训练；--check 不等价于这项 GPU 检查
-# 输出到独立的 emoset_grpo_2b_8k_smoke 目录
-CUDA_VISIBLE_DEVICES=2,3 bash scripts/run_emoset_grpo.sh --smoke
+# 输出到独立的 emoset_grpo_2b_8k_bs32_smoke 目录
+bash scripts/run_emoset_grpo.sh --smoke
 ```
 
-单卡 micro batch 默认 **8**、梯度累积默认 **2**、每图回答数默认 **4**，
-两卡下每步仍处理 8 张图 / 32 条回答，与原训练的有效 batch 相同。
+每个训练 step 默认处理 **32 张图片**，每图生成 **4 个回答**，共 **128 条回答**。
+单卡 micro batch 为 **32 条回答**、梯度累积为 **4**，随后更新一次模型参数。
+`data.train_batch_size=32` 和 `ppo_mini_batch_size=32` 按图片计数；
+`BATCH_SIZE=32` 与 actor/log-prob micro batch 按回答计数。
+8,000 张训练图每个 epoch 为 **250 steps**，2 epochs 共 **500 steps**。
 计算公式为 `每步图片数 = BATCH_SIZE × GRADIENT_ACCUMULATION_STEPS × GPU 数 / ROLLOUT_N`。
 每步图片数必须为整数并整除 8,000；脚本会在加载数据前检查。
 actor/log-prob micro batch、有效 batch 和 GPU 数统一由脚本推导，不能单独用 Hydra 覆盖。
 其他 Hydra 参数可按上述形式追加。
+
+修改 batch 时，保存脚本顶部 `batch_size="${BATCH_SIZE:-32}"` 的默认数字，或在启动命令前设置
+`BATCH_SIZE=32 GRADIENT_ACCUMULATION_STEPS=4`。环境变量优先于脚本默认值，脚本生成的批次参数覆盖 YAML。
+`--help` 显示当前参数值，启动时的 `Batch 设置` 行显示实际每步图片数和回答数；已经运行的进程不会重新读取这些修改。
 
 Qwen3.5 使用保留 padding 的独立批次维度，关闭动态 batch，SP=1。
 `BATCH_SIZE=1` 时才自动启用单样本去 padding；所有批次仍须满足整除约束。
@@ -462,13 +472,109 @@ Qwen3.5 使用保留 padding 的独立批次维度，关闭动态 batch，SP=1�
 验证和测试输出、基线结果及日志；DeepSeek 结果和外部原版模型保留。
 本节的 8k 配置使用新的数据和实验目录。
 
+## 普通 GRPO 使用原版 EMO-R3 参数（GPU 4）
+
+新增入口 `scripts/run_emoset_grpo_emor3_aligned.sh`，配置为
+`verl/trainer/config/emoset_grpo_emor3_aligned.yaml`。对齐目标是
+`../emo-r3/examples/qwen3_5_2b_emoset.yaml` 的原版 EMO-R3 参数。
+模型从原版 Qwen3.5-2B 开始，保留普通 GRPO 的 `GRPO_PROMPT` 和 boxed 正确性 0/1 奖励。
+使用同一份 8,000 张训练图、256 张验证图，不生成反思回答。
+
+```bash
+cd /data/xiyan.zhao/work/Draftout
+
+# CPU 预检配置、数据、图像处理器和奖励；不加载权重
+bash scripts/run_emoset_grpo_emor3_aligned.sh --check
+
+# 新实验，默认使用物理 GPU 4
+CUDA_VISIBLE_DEVICES=4 bash scripts/run_emoset_grpo_emor3_aligned.sh
+```
+
+| 设置 | 新实验默认值 |
+| --- | --- |
+| Batch | 每步 8 图 × 4 回答；微批 16 回答，累积 2 次 |
+| 训练长度 | 2 epochs / 2,000 steps；每 25 步验证、保存 |
+| 优化器 | fused AdamW，lr `2e-6`，weight decay `0.01`，betas `0.9/0.999`，无 warmup、constant LR |
+| KL | actor loss 加 `0.01 × low_var_kl`，reference 为原版模型；任务 reward 仍为 0/1 |
+| PPO | clip 下界 `0.2`、上界 `0.3`，dual clip `3`，token-mean loss，1 PPO epoch |
+| 精度 | FSDP1；actor/reference 参数、reduce、buffer 均 BF16；actor 参数和优化器 offload |
+| 训练采样 | n=4，temperature=1，top-p=1，top-k=-1，seed=42 |
+| CUDA Graph | 开启 `FULL_DECODE_ONLY`，capture sizes `[1,2,4,8,16,32]` |
+| vLLM | memory utilization `0.35`，max model length `3072`，batched tokens `4096`，max seqs `32` |
+| 验证 | batch=64，n=1，temperature=`0.6`，top-p=`0.95`，采样生成 |
+
+验证采样也按原版 EMO-R3 对齐，因此训练中的验证曲线与原普通 GRPO、
+“EMO-R3 对齐普通 GRPO”实验的 greedy 验证不属于同一生成协议。
+最终模型比较应统一使用 greedy 测试集评测。
+
+`actor.use_rollout_log_probs=true` 在本配置中表示更新时使用独立 actor 前向计算的
+`old_log_probs`：vLLM log-prob 和 bypass 均关闭，避免单 minibatch 时改用当前 log-prob 的 detach 值。
+两仓仍存在执行实现差异：本仓库使用 async rollout，原版 EMO-R3 使用 sync rollout；
+reference 在本仓库通过 FSDP CPUOffload 卸载，原版 EMO-R3 手动卸载。
+
+checkpoint、逐条验证结果、日志和缓存保存在独立的
+`outputs/emoset_grpo_emor3_aligned/` 下。默认实验名为
+`emoset_grpo_2b_8k_bs8_emor3_aligned`，Ray 临时目录为
+`/tmp/grpo_emor3_${UID}`（按当前用户 UID 展开），独立启动本地 Ray 集群。
+Ray 会继续追加 session 和 socket 文件名，临时目录须保持简短，避免超过 Linux 的 107 字节 socket 路径限制。
+默认 `resume_mode=disable`；如已有 checkpoint，会拒绝覆盖。
+恢复同一实验时追加 `trainer.resume_mode=auto`；新实验的 prompt 契约还记录参数配方，
+防止续跑原普通 GRPO checkpoint 或混入另一套训练参数。
+
+## Draft 使用原版 EMO-R3 参数（GPU 2）
+
+入口 `scripts/run_emoset_draft_grpo_emor3_aligned.sh` 使用独立配置
+`verl/trainer/config/emoset_draft_grpo_emor3_aligned.yaml`。
+它继承上方普通 GRPO → EMO-R3 实验的优化器、KL、PPO、精度、采样及验证设置：
+lr `2e-6`、WD `0.01`、actor KL `0.01`、clip `0.2/0.3`、dual clip `3`、
+token-mean、fused AdamW、FSDP1、BF16、FULL_DECODE_ONLY CUDA Graph。
+前缀缓存按原版 EMO-R3 关闭。验证使用 temperature `0.6`、top-p `0.95`、n=1、batch=64。
+
+Draft 方法保持 2 draft × 2 continuation、20 步格式预热及分段 advantage，
+EMA β=`0.9`、shrink_min=`0.1`、eps=`1e-6`。KL 正则同时用于预热和正式 Draft 阶段，
+任务奖励仍是预热阶段严格格式正确性、正式阶段 boxed 正确性 0/1。
+默认每步 8 图 / 32 回答，微批 16、累积 2，训练 2 epochs / 2,000 步，含预热。
+
+```bash
+cd /data/xiyan.zhao/work/Draftout
+bash scripts/run_emoset_draft_grpo_emor3_aligned.sh --check
+CUDA_VISIBLE_DEVICES=2 bash scripts/run_emoset_draft_grpo_emor3_aligned.sh
+```
+
+输出根目录为 `outputs/emoset_draft_grpo_emor3_aligned/`，默认实验名
+`emoset_draft_grpo_2b_8k_bs8_emor3_aligned`。从原版模型开始，默认拒绝覆盖已有 checkpoint；
+续跑同一实验时追加 `trainer.resume_mode=auto`，同时校验参数契约及 Draft EMA 状态。
+Ray 临时文件使用 data 分区的短路径 `/data/xiyan.zhao/work/.ray_de`，独立启动本地集群。
+
 ## 2×2 Draft GRPO：全局收缩与分段 advantage
 
 入口是 `scripts/run_emoset_draft_grpo.sh`，复用原训练脚本、数据、vLLM rollout、
 奖励接口和 PPO clipped loss。配置位于 `verl/trainer/config/emoset_draft_grpo.yaml`，
-独立实验目录为 `outputs/emoset_grpo/checkpoints/emoset_draft_grpo_2b_8k_warmup20_fallback/`。
+优化版独立实验目录为 `outputs/emoset_grpo/checkpoints/emoset_draft_grpo_2b_8k_warmup20_fallback_graph_apc/`。
+此前已经完成的 `emoset_draft_grpo_2b_8k_warmup20_fallback/` 及其测试结果保留，默认不会从其第 2000 步自动恢复。
 与普通 GRPO 使用相同的 8,000 张训练图和 256 张验证图，总共训练 2 epochs。
 原来的 `run_emoset_grpo.sh` 仍可用于普通 GRPO。
+
+优化版 rollout 开启 `enforce_eager=false`、`compilation_config.mode=0` 和
+`FULL_DECODE_ONLY` CUDA Graph，capture sizes 为 `[1,2,4,8,16,32]`，与 EMO-R3
+的 decode graph 设置对齐。优势公式、奖励、学习率、数据、像素、微批 16 和梯度累积 2 不变。
+每个 draft 生成完毕后立即并发提交自己的两条续写，无须等待另一条 draft；最后仍按
+`draft_id/branch_id` 返回完整 2×2 分组。所有已提交的生成在异常或取消时都会等待结束，
+不会让残留请求与下一次参数更新交叠。
+
+同一张图的 draft 和续写共享服务器亲和性，每次实际引擎请求仍使用独立 ID。
+前缀缓存使用当前 Qwen3.5 支持的 `mamba_cache_mode=align`，每次模型权重更新前及
+rollout 休眠前同步清理 KV 与视觉编码缓存；同轮各分支间保留缓存。
+**align 只能复用完整缓存块，不能复用任意长度的 draft 边界。** 本环境的 Qwen3.5
+会将缓存块自动上调到 544 tokens，显式设更小的 `block_size` 也不会缩小它。
+引擎还保留最后一个输入 token 用于计算 logits，所以输入恰好 544 tokens 时也没有可复用的完整块。
+抽查旧训练的正常共享前缀均短于该长度，因此开启 APC 不代表这些续写已经命中 KV 缓存，
+也不能据此承诺提速。没有为凑满缓存块添加 token、改动精度或改变分组。
+
+rollout JSONL 新增 `draft_cached_tokens`、`continuation_cached_tokens` 和
+`continuation_prompt_tokens`，前两项直接来自引擎统计：`0` 是零命中，`null` 是该后端未提供统计；
+没有续写请求的 fallback 分支分别记录 `null` 和 0。`draft_cached_tokens` 会随两条续写重复，
+统计时应按 `(image_id,draft_id)` 去重。实际速度与命中率需在 GPU smoke 后检查，CPU 预检不代表已经测得加速。
 
 使用当前 `EMOTION_ANALYSIS_DRAFT_PROMPT`，在 `<draft>...</draft>` 内只列 1–3 个分析角度，
 然后用一段正文联合分析，最后给出 boxed 答案。数据独立保存在
@@ -549,17 +655,17 @@ cd /data/xiyan.zhao/work/Draftout
 bash scripts/run_emoset_draft_grpo.sh --check
 
 # 正式训练；已有同一 Draft GRPO 实验 checkpoint 时自动恢复
-CUDA_VISIBLE_DEVICES=2,3 bash scripts/run_emoset_draft_grpo.sh
+bash scripts/run_emoset_draft_grpo.sh
 
 # 可选 GPU 检查：独立 smoke 实验，20 步普通 GRPO + 1 步 Draft GRPO 更新
-CUDA_VISIBLE_DEVICES=2,3 bash scripts/run_emoset_draft_grpo.sh --smoke
+bash scripts/run_emoset_draft_grpo.sh --smoke
 
 # 最小 CPU 正确性检查
 CUDA_VISIBLE_DEVICES='' /data/xiyan.zhao/anaconda3/envs/vision-opd/bin/python \
   -m unittest discover -s tests -p 'test_draft_*.py' -v
 ```
 
-Draft GRPO 入口默认单卡 batch 8、梯度累计 2；两卡每步 8 张图 / 32 条完整回答。
+Draft GRPO 入口固定只用物理 GPU 2、单卡 batch 16、梯度累积 2；每步 8 张图 / 32 条完整回答。
 8,000 张训练图每个 epoch 为 1,000 步，2 epochs 共 2,000 步。
 从头训练的 20 步普通 GRPO 预热包含在这 2,000 步中，随后执行 1,980 步 Draft GRPO。
 可通过 `BATCH_SIZE` 和 `GRADIENT_ACCUMULATION_STEPS` 覆盖。

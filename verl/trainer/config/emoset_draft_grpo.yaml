@@ -22,6 +22,21 @@ draft_grpo:
 
 actor_rollout_ref:
   rollout:
+    # Match the proven Qwen3.5 decode-graph settings used by EMO-R3.
+    # Compilation stays disabled; only decode CUDA graphs are captured.
+    enforce_eager: false
+    enable_chunked_prefill: true
+    enable_prefix_caching: true
+    engine_kwargs:
+      vllm:
+        # Qwen3.5 does not support mamba_cache_mode=all in vLLM 0.19.
+        # align reuses complete cache blocks, not arbitrary draft boundaries.
+        mamba_cache_mode: align
+        disable_chunked_mm_input: false
+        compilation_config:
+          mode: 0
+          cudagraph_mode: FULL_DECODE_ONLY
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 32]
     agent:
       agent_loop_manager_class: emotion_grpo.draft_rollout.DraftAgentLoopManager
 
@@ -29,6 +44,7 @@ custom_reward_function:
   name: compute_draft_score
 
 trainer:
-  experiment_name: emoset_draft_grpo_2b_8k_warmup20_fallback
+  # Keep the completed eager run intact; do not auto-resume its final step.
+  experiment_name: emoset_draft_grpo_2b_8k_warmup20_fallback_graph_apc
   # Keep leaf IDs/prefix boundaries inspectable with the existing JSONL logger.
   rollout_data_dir: ${trainer.default_local_dir}/rollout

@@ -1,0 +1,104 @@
+defaults:
+  - emoset_grpo
+  - _self_
+
+# Keep ordinary GRPO's prompt, data and binary reward; match the original EMO-R3 recipe.
+emor3_alignment: true
+
+data:
+  cache_dir: ${project_root}/outputs/emoset_grpo_emor3_aligned/cache/verl
+  train_batch_size: 8
+  val_batch_size: 64
+
+actor_rollout_ref:
+  actor:
+    strategy: fsdp
+    ppo_mini_batch_size: 8
+    ppo_micro_batch_size_per_gpu: 16
+    # Preserve old_log_probs from the separate actor forward pass, as EMO-R3 does.
+    # rollout.calculate_log_probs remains false, so these are not vLLM log-probs.
+    use_rollout_log_probs: true
+    use_kl_loss: true
+    kl_loss_coef: 0.01
+    kl_loss_type: low_var_kl
+    loss_agg_mode: token-mean
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.3
+    clip_ratio_c: 3.0
+    optim:
+      lr: 2.0e-6
+      weight_decay: 0.01
+      betas: [0.9, 0.999]
+      lr_warmup_steps: 0
+      lr_warmup_steps_ratio: 0.0
+      lr_scheduler_type: constant
+      override_optimizer_config:
+        fused: true
+    fsdp_config:
+      strategy: fsdp
+      model_dtype: bfloat16
+      dtype: bfloat16
+      mixed_precision:
+        param_dtype: bf16
+        reduce_dtype: bf16
+        buffer_dtype: bf16
+  ref:
+    strategy: fsdp
+    log_prob_micro_batch_size_per_gpu: ${actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu}
+    log_prob_use_dynamic_bsz: false
+    use_torch_compile: false
+    fsdp_config:
+      strategy: fsdp
+      model_dtype: bfloat16
+      dtype: bfloat16
+      param_offload: true
+      use_torch_compile: false
+      mixed_precision:
+        param_dtype: bf16
+        reduce_dtype: bf16
+        buffer_dtype: bf16
+  rollout:
+    # This checkout supports async rollout only; the original EMO-R3 uses sync.
+    mode: async
+    log_prob_micro_batch_size_per_gpu: 16
+    gpu_memory_utilization: 0.35
+    max_model_len: 3072
+    enforce_eager: false
+    limit_images: 1
+    engine_kwargs:
+      vllm:
+        seed: 42
+        mm_processor_kwargs:
+          min_pixels: 65536
+          max_pixels: 262144
+        compilation_config:
+          mode: 0
+          cudagraph_mode: FULL_DECODE_ONLY
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 32]
+          pass_config:
+            fuse_allreduce_rms: false
+        kernel_config:
+          enable_flashinfer_autotune: false
+    val_kwargs:
+      temperature: 0.6
+      top_p: 0.95
+      n: 1
+      do_sample: true
+
+algorithm:
+  # KL belongs in the actor loss only, never in the correctness reward.
+  use_kl_in_reward: false
+  kl_ctrl:
+    kl_coef: 0.0
+
+trainer:
+  experiment_name: emoset_grpo_2b_8k_bs${data.train_batch_size}_emor3_aligned
+  resume_mode: disable
+  default_local_dir: ${project_root}/outputs/emoset_grpo_emor3_aligned/checkpoints/${trainer.experiment_name}
+  validation_data_dir: ${trainer.default_local_dir}/validation
+
+ray_kwargs:
+  ray_init:
+    # Start a separate cluster instead of joining an existing GPU 2 experiment.
+    address: local
+    num_cpus: 8

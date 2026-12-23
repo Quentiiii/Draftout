@@ -1,4 +1,4 @@
-"""CPU correctness checks for the 2 x 2 draft advantage estimator."""
+"""CPU correctness checks for grouped draft and continuation advantages."""
 
 import itertools
 import json
@@ -14,16 +14,16 @@ from emotion_grpo.draft_advantage import DraftAdvantageEstimator, compute_draft_
 
 def make_batch(rewards, *, order=None, draft_counts=None):
     rewards = torch.as_tensor(rewards, dtype=torch.float32)
-    image_count = rewards.shape[0]
-    rows = image_count * 4
+    image_count, num_drafts, num_branches = rewards.shape
+    rows = image_count * num_drafts * num_branches
     responses = torch.zeros((rows, 8), dtype=torch.long)
     masks = torch.zeros_like(responses)
     scores = torch.zeros((rows, 8), dtype=torch.float32)
     metadata = {key: [] for key in ("image_id", "draft_id", "branch_id", "draft_token_count")}
-    for image, draft, branch in itertools.product(range(image_count), range(2), range(2)):
-        row = image * 4 + draft * 2 + branch
+    for image, draft, branch in itertools.product(range(image_count), range(num_drafts), range(num_branches)):
+        row = (image * num_drafts + draft) * num_branches + branch
         draft_count = 2 + draft if draft_counts is None else draft_counts[image][draft]
-        active_count = 6 + branch
+        active_count = 6 + branch % 2
         responses[row, :draft_count] = torch.arange(draft_count) + 10 * image + 3 * draft + 1
         responses[row, draft_count:active_count] = 50 + branch
         responses[row, active_count - 1] = 99  # EOS is an active suffix token.
@@ -79,6 +79,44 @@ class SegmentFormulaTests(unittest.TestCase):
 
 
 class DraftEstimatorTests(unittest.TestCase):
+    def test_four_continuations_have_correct_anova_degrees_of_freedom_and_leaf_advantages(self):
+        rewards = [[[1, 1, 1, 1], [1, 0, 0, 0]]]
+        config = {"num_continuations_per_draft": 4, "ema_beta": 0}
+        estimator = DraftAdvantageEstimator(config)
+        order = [6, 2, 5, 1, 4, 3, 7, 0]
+        batch = make_batch(rewards, order=order, draft_counts=[[2, 0]])
+        batch, metrics = estimator.compute(batch)
+        # Per-draft means are 1 and 1/4. The within-draft sum of squares
+        # is 3/4 and is pooled over 2*(4-1) degrees of freedom.
+        self.assertEqual(metrics["draft/MS_B"], 1.125)
+        self.assertEqual(metrics["draft/MS_W"], 0.125)
+        self.assertEqual(metrics["draft/reward_mean"], 0.625)
+        self.assertEqual(metrics["draft/fallback_draft_fraction"], 0.5)
+        self.assertAlmostEqual(metrics["draft/s"], 8/9, delta=0.004)
+        segment = compute_draft_advantages(torch.tensor(rewards), metrics["draft/s"])
+        for row, leaf in enumerate(order):
+            draft, branch = divmod(leaf, 4)
+            count = batch.non_tensor_batch["draft_token_count"][row]
+            length = batch.batch["response_mask"][row].sum().item()
+            adv = batch.batch["advantages"][row]
+            self.assertTrue(torch.all(adv[:count] == segment["draft_adv"][0, draft]))
+            self.assertTrue(torch.all(adv[count:length] == segment["suffix_adv"][0, draft, branch]))
+            self.assertTrue(torch.all(adv[length:] == 0))
+        self.assertEqual(metrics["draft/mean_abs_suffix_adv"], segment["suffix_adv"].abs().mean().item())
+        saved = json.loads(json.dumps(estimator.state_dict()))
+        restored = DraftAdvantageEstimator(config)
+        restored.load_state_dict(saved)
+        self.assertEqual(restored.state_dict(), saved)
+        with self.assertRaisesRegex(ValueError, "config"):
+            DraftAdvantageEstimator().load_state_dict(saved)
+        with self.assertRaisesRegex(ValueError, "4 branches"):
+            estimator.compute(make_batch([[[1, 0], [0, 1]]]))
+        bad_prefix = make_batch(rewards)
+        bad_prefix.batch["responses"][3, 0] += 1
+        with self.assertRaisesRegex(ValueError, "prefix"):
+            estimator.compute(bad_prefix)
+        self.assertEqual(estimator.state_dict(), saved)
+
     def test_stats_center_within_images_instead_of_across_image_difficulty(self):
         batch = make_batch([[[1, 1], [1, 1]], [[0, 0], [0, 0]]])
         result, metrics = DraftAdvantageEstimator().compute(batch)

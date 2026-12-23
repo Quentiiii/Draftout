@@ -40,6 +40,7 @@ from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.chat_template import initialize_system_prompt, resolve_custom_chat_template
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.fs import copy_to_local
+from verl.utils.internvl import internvl_images, internvl_inputs, internvl_pixels, is_internvl
 from verl.utils.model import compute_position_id_with_mask
 from verl.utils.ray_utils import get_event_loop
 from verl.utils.rollout_trace import (
@@ -249,6 +250,8 @@ class AgentLoopBase(ABC):
             dict: Multi-modal data with keys "images" and "videos".
         """
         multi_modal_data = {}
+        if is_internvl(self.processor):
+            return {"images": await self.loop.run_in_executor(None, internvl_images, messages)}
         if self.processor is not None:
             images, videos = await self.dataset_cls.process_vision_info(
                 messages, image_patch_size=self.processor.image_processor.patch_size, config=self.dataset_config
@@ -303,14 +306,17 @@ class AgentLoopBase(ABC):
             else:
                 video_metadatas = None
 
-            model_inputs = self.processor(
-                text=[raw_prompt],
-                images=images,
-                videos=videos,
-                video_metadatas=video_metadatas,
-                return_tensors="pt",
-                do_sample_frames=False,
-            )
+            if is_internvl(self.processor):
+                model_inputs = internvl_inputs(self.processor, raw_prompt, images)
+            else:
+                model_inputs = self.processor(
+                    text=[raw_prompt],
+                    images=images,
+                    videos=videos,
+                    video_metadatas=video_metadatas,
+                    return_tensors="pt",
+                    do_sample_frames=False,
+                )
             prompt_ids = model_inputs.pop("input_ids").squeeze(0).tolist()
         else:
             prompt_ids = await self.loop.run_in_executor(
@@ -722,6 +728,8 @@ class AgentLoopWorker:
             return multi_modal_inputs
 
         images = output.multi_modal_data.get("images")
+        if is_internvl(self.processor):
+            return internvl_pixels(self.processor, images)
         videos = output.multi_modal_data.get("videos")
         # split the videos and according metadatas
         if videos is not None:
@@ -752,7 +760,7 @@ class AgentLoopWorker:
 
     def _compute_position_ids(self, input_ids, attention_mask, multi_modal_inputs) -> torch.Tensor:
         """Compute position ids for multi-modal inputs."""
-        if self.processor is None:
+        if self.processor is None or is_internvl(self.processor):
             return compute_position_id_with_mask(attention_mask)  # (1, seq_len)
 
         multi_modal_kwargs = {

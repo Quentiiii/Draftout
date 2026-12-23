@@ -1,0 +1,22 @@
+\paragraph{Implementation Details.}
+We implement Draftout using \texttt{verl} and vLLM.
+We fine-tune all parameters of Qwen3.5-2B and Qwen3.5-4B with BF16 mixed precision on one and two NVIDIA A100 GPUs (80\,GB each), respectively.
+Using a fixed seed of 42, we sample 1,000 training images and 32 validation images per emotion without replacement from the corresponding EmoSet splits.
+This yields 8,000 training images and 256 validation images.
+We use AdamW with a constant learning rate of $2\times10^{-6}$, a PPO clipping threshold of $\epsilon=0.2$, and no KL penalty ($\beta=0$).
+
+Each update uses a global batch of $B=8$ images.
+For the first 20 updates, we sample $G$ independent responses per image and apply GRPO, rewarding a correct answer only if the response contains a draft, a separate analysis, and a single boxed label.
+We then switch to draft tree rollouts and the binary reward defined in Section~\ref{sec:draft_credit}.
+We sample $n=2$ drafts per image and $m\in\{2,4\}$ continuations per draft at a temperature of $1.0$, with a limit of 1,024 tokens per complete response.
+We fix the budget at 64,000 training rollouts per model and setting, including warm-up.
+This gives 2,000 updates (two epochs) for $G=4$ and 1,000 updates (one epoch) for $G=8$.
+We initialize both moving averages at zero and use a decay factor of $0.9$.
+We lower-bound the denominator $\tilde{M}_b$ by $10^{-6}$, clip $\gamma$ to $[0.1,1]$, and set the self-distillation coefficient to $\alpha=0.05$.
+
+\paragraph{Evaluation Protocol.}
+We evaluate the final Draftout checkpoint by greedily decoding one response per image without branching.
+We use the official EmoSet test split (17,716 images) and all images from Emotion6 (1,980), Emo8 (8,930), and Abstract (280).
+For Abstract, we select the emotion with the most votes and resolve ties by choosing the first tied category in the original annotation file.
+We report accuracy (ACC) and macro-averaged F1 as percentages, counting unparseable predictions as errors.
+We average each metric equally across the four datasets.

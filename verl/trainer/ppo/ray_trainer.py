@@ -540,10 +540,11 @@ class RayPPOTrainer:
             sample_gts = [item.non_tensor_batch.get("reward_model", {}).get("ground_truth", None) for item in batch]
 
             reward_extra_infos_to_dump = reward_extra_infos_dict.copy()
-            # Persist enough identifiers to reconstruct each image's 2x2 draft/continuation group.
+            # Persist the image, draft and continuation identifiers for each response.
             for key in (
                 "image_id", "draft_id", "branch_id", "draft_token_count",
                 "draft_fallback", "draft_fallback_reason",
+                "draft_cached_tokens", "continuation_cached_tokens", "continuation_prompt_tokens",
             ):
                 if key in batch.non_tensor_batch:
                     reward_extra_infos_to_dump[key] = batch.non_tensor_batch[key].tolist()
@@ -2118,6 +2119,7 @@ class RayPPOTrainer:
         # Get dp_size from dispatch info to correctly balance across data parallel ranks
         # Note: world_size may include tensor/pipeline parallel dimensions, but we only want DP
         dp_size = self._get_dp_size(self.actor_rollout_wg, "actor")
+        align_token_mean = self.config.actor_rollout_ref.actor.get("align_dp_microbatch_token_mean", False)
 
         # Use group-level balancing for PrefixGrouper to keep same-uid samples together
         if getattr(self, "use_prefix_grouper", False) and "uid" in batch.non_tensor_batch:
@@ -2158,7 +2160,9 @@ class RayPPOTrainer:
                 for j, part in enumerate(rearrange_minibatch_lst):
                     global_partition_lst[j].extend([x + minibatch_size * i for x in part])
         else:
-            global_partition_lst = get_seqlen_balanced_partitions(workload_lst, k_partitions=dp_size, equal_size=True)
+            # Reproduce the single-rank row order before splitting it across the two GPUs.
+            partitions = 1 if align_token_mean else dp_size
+            global_partition_lst = get_seqlen_balanced_partitions(workload_lst, k_partitions=partitions, equal_size=True)
         # Place smaller micro-batches at both ends to reduce the bubbles in pipeline parallel.
         # Skip reordering within partitions for PrefixGrouper to maintain uid grouping
         if not getattr(self, "use_prefix_grouper", False):
@@ -2166,6 +2170,13 @@ class RayPPOTrainer:
                 partition.sort(key=lambda x: (workload_lst[x], x))
                 ordered_partition = partition[::2] + partition[1::2][::-1]
                 global_partition_lst[idx] = ordered_partition
+
+        if align_token_mean:
+            if dp_size != 2 or len(global_partition_lst) != 1 or batch_size % dp_size:
+                raise ValueError("Aligned token means require two DP ranks and one evenly divisible ordered batch.")
+            order = global_partition_lst[0]
+            # Each half is a complete reference microbatch. Dispatch sends one half to each rank.
+            global_partition_lst = [order[:batch_size // 2], order[batch_size // 2:]]
 
         # reorder based on index. The data will be automatically equally partitioned by dispatch function
         global_idx = torch.tensor([j for partition in global_partition_lst for j in partition])
@@ -2219,7 +2230,7 @@ class RayPPOTrainer:
 
         return ref_log_prob
 
-    def _compute_old_log_prob(self, batch: DataProto):
+    def _compute_old_log_prob(self, batch: DataProto, *, calculate_entropy=True):
         if self.use_legacy_worker_impl == "disable":
             # TODO: remove step 1, 2, 4 after we make the whole training tensordict and padding free
             # step 1: convert dataproto to tensordict.
@@ -2227,22 +2238,37 @@ class RayPPOTrainer:
             # step 2: convert from padding to nopadding
             batch_td = left_right_2_no_padding(batch_td)
             # step 3: add meta info
-            tu.assign_non_tensor(batch_td, calculate_entropy=True, compute_loss=False)
+            tu.assign_non_tensor(batch_td, calculate_entropy=calculate_entropy, compute_loss=False)
             output = self.actor_rollout_wg.compute_log_prob(batch_td)
             # gather output
-            entropy = tu.get(output, "entropy")
             log_probs = tu.get(output, "log_probs")
-            old_log_prob_mfu = tu.get(output, "metrics")["mfu"]
+            old_log_prob_mfu = tu.get(output, "metrics").get("mfu", 0)
             # step 4. No padding to padding
-            entropy = no_padding_2_padding(entropy, batch_td)
             log_probs = no_padding_2_padding(log_probs, batch_td)
             # step 5: rebuild a tensordict and convert to dataproto
-            old_log_prob = tu.get_tensordict({"old_log_probs": log_probs.float(), "entropys": entropy.float()})
+            tensors = {"old_log_probs": log_probs.float()}
+            if calculate_entropy:
+                tensors["entropys"] = no_padding_2_padding(tu.get(output, "entropy"), batch_td).float()
+            old_log_prob = tu.get_tensordict(tensors)
             old_log_prob = DataProto.from_tensordict(old_log_prob)
         else:
+            if not calculate_entropy:
+                batch.meta_info["calculate_entropy"] = False
             old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
             old_log_prob_mfu = 0
         return old_log_prob, old_log_prob_mfu
+
+    def _score_draft_prompts(self, batch: DataProto) -> torch.Tensor:
+        # Equal rank lengths keep FSDP collectives in sync. A padded Qwen3.5
+        # forward also needs B >= 2 for the recurrent layers to mask padding.
+        dp_size = self._get_dp_size(self.actor_rollout_wg, "actor")
+        rank_rows = (len(batch) + dp_size - 1) // dp_size
+        micro_size = self.config.actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu
+        if micro_size > 1 and rank_rows % micro_size == 1:
+            rank_rows += 1
+        padded, pad_size = pad_dataproto_to_divisor(batch, dp_size * rank_rows)
+        scores, _ = self._compute_old_log_prob(padded, calculate_entropy=False)
+        return unpad_dataproto(scores, pad_size).batch["old_log_probs"]
 
     def _update_actor(self, batch: DataProto) -> DataProto:
         rollout_config = self.config.actor_rollout_ref.rollout
@@ -2611,7 +2637,16 @@ class RayPPOTrainer:
                             skip_advantage_for_vopd = bool(torch.all(batch.batch["self_distillation_mask"] > 0.5).item())
 
                         if self.draft_training is not None:
-                            batch, draft_metrics = self.draft_training.compute_advantage(batch, self.global_steps)
+                            # vLLM may return sampling-processor logprobs. Only the
+                            # actor recomputation is directly comparable to hinted scores.
+                            base_log_probs = (
+                                None if bypass_recomputing_logprobs or reuse_rollout_log_probs
+                                else batch.batch["old_log_probs"]
+                            )
+                            batch, draft_metrics = self.draft_training.compute_advantage(
+                                batch, self.global_steps, tokenizer=self.tokenizer,
+                                score_prompts=self._score_draft_prompts, base_log_probs=base_log_probs,
+                            )
                             metrics.update(draft_metrics)
                         elif not skip_advantage_for_vopd:
                             # compute advantages, executed on the driver process

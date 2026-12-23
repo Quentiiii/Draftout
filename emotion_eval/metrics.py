@@ -6,6 +6,17 @@ from collections.abc import Sequence
 from .data import canonical_label
 
 
+def parse_boxed_prediction(text: str, labels: Sequence[str]) -> str | None:
+    """Use the ordinary GRPO reward rule: exactly one canonical boxed label."""
+    if not isinstance(text, str):
+        return None
+    # Include malformed boxes in the count, so a broken second answer is rejected.
+    if len(re.findall(r"\\boxed\b", text)) != 1:
+        return None
+    match = re.search(r"\\boxed\s*\{([^{}]*)\}", text)
+    return canonical_label(match.group(1), labels) if match is not None else None
+
+
 def parse_prediction(text: str, labels: Sequence[str]) -> str | None:
     """Accept one label ignoring case; return the configured canonical spelling."""
     text = text.strip().lower()

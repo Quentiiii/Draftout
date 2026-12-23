@@ -32,3 +32,17 @@ GRPO_PROMPT = (
     "Think step by step about the visible evidence to infer the emotion. "
     "Finally, output the chosen label in \\boxed{{}}."
 )
+
+# EMO-R3's prepare_data.QUESTION plus format_prompt/emor3.jinja, rendered with
+# Template(template.strip()).render(content=question). Predictors insert the
+# image placeholder and its following newline; preserve all remaining spacing.
+EMOR3_PROMPT = (
+    "What is the primary emotion conveyed by the image?\n"
+    "Choose exactly one label from: {labels}.\n\n"
+    "You First think the emotional meaning step by step, and then provide the final answer.\n\n"
+    "The reasoning process MUST follow the structure below:\n"
+    "<step1>Identify what in the scene could trigger emotion (action, face, environment).</step1>\n"
+    "<step2>Describe how a human would feel about it.</step2>\n"
+    "<step3>Conclude if the emotion is positive or negative, and if it's high or low arousal.</step3>\n\n"
+    "The final answer MUST BE put in \\boxed{{}}."
+)

@@ -39,6 +39,8 @@ class TokenOutput(BaseModel):
     """routed experts of response token ids"""
     stop_reason: Optional[str] = None
     """stop reason: 'completed', 'aborted', or None for unknown"""
+    num_cached_tokens: Optional[int] = None
+    """Engine-reported prefix cache hits; None when the backend does not report them."""
 
 
 class RolloutMode(Enum):

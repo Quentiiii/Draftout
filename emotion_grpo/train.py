@@ -42,6 +42,20 @@ def prompt_contract(config: DictConfig | None = None) -> dict:
                 "num_drafts", "num_continuations_per_draft", "ema_beta", "shrink_min", "eps",
             )},
         })
+        if draft.get("advantage_mode", "sae") == "grpo":
+            contract["draft_grpo"]["advantage_mode"] = "grpo"
+            contract["draft_grpo"]["norm_adv_by_std_in_grpo"] = True
+    if config is not None and config.get("emor3_alignment", False):
+        contract.update({
+            "schema_version": 4 if draft_method else 3,
+            "method": "draft_grpo_emor3_hparams_v1" if draft_method else "ordinary_grpo_emor3_hparams_v1",
+            "alignment": emor3_alignment_summary(config),
+        })
+    if draft_method and config.draft_grpo.get("opsd_alpha", 0.0):
+        contract["draft_grpo"]["analysis_opsd"] = {
+            "method": "polarity_then_fine_v1",
+            "alpha": config.draft_grpo.opsd_alpha,
+        }
     return contract
 
 
@@ -79,7 +93,7 @@ def check_checkpoint_prompt(config: DictConfig) -> dict:
         # Resume warmup is a launch policy, not part of the saved estimator.
         # Old contracts omitted on_resume (and always warmed up); permit this
         # one policy to change while still checking every other contract field.
-        if (expected["schema_version"] == 2 and isinstance(saved, dict)
+        if (expected["schema_version"] in (2, 4) and isinstance(saved, dict)
                 and isinstance(saved.get("warmup"), dict)):
             comparable = {**saved, "warmup": {**saved["warmup"], "on_resume": expected["warmup"]["on_resume"]}}
         if comparable != expected:
@@ -87,7 +101,7 @@ def check_checkpoint_prompt(config: DictConfig) -> dict:
                 f"Checkpoint prompt/reward contract does not match the current recipe: {path}. "
                 "Use a new trainer.experiment_name."
             )
-    if expected["schema_version"] == 2:
+    if expected["schema_version"] in (2, 4):
         checkpoint = None
         if mode == "resume_path":
             checkpoint = Path(config.trainer.resume_from_path).expanduser().resolve()
@@ -109,6 +123,69 @@ def check_checkpoint_prompt(config: DictConfig) -> dict:
     return expected
 
 
+def rollout_execution_summary(config: DictConfig) -> dict:
+    """Describe engine optimizations separately from the algorithm contract."""
+    rollout = config.actor_rollout_ref.rollout
+    engine = rollout.get("engine_kwargs", {}).get("vllm", {}) or {}
+    compilation = engine.get("compilation_config", {}) or {}
+    note = "disabled"
+    if rollout.enable_prefix_caching:
+        note = (
+            "Only complete aligned blocks can be reused. The CPU audit of local Qwen3.5-2B found "
+            "544-token blocks; confirm the engine's resolved block size. Short shared prefixes may have zero hits. Inspect "
+            "continuation_cached_tokens in rollout JSONL; null means unavailable."
+        )
+        if config.get("internvl", False):
+            note = "InternVL uses standard attention KV blocks."
+    return {
+        "enforce_eager": rollout.enforce_eager,
+        "cudagraph_mode": "NONE" if rollout.enforce_eager else compilation.get("cudagraph_mode", "default"),
+        "cudagraph_capture_sizes": list(compilation.get("cudagraph_capture_sizes", [])),
+        "enable_prefix_caching": rollout.enable_prefix_caching,
+        "mamba_cache_mode": engine.get("mamba_cache_mode", "none"),
+        "prefix_cache_note": note,
+    }
+
+
+def emor3_alignment_summary(config: DictConfig) -> dict:
+    """Record the reverse-alignment experiment without changing its task reward."""
+    actor = config.actor_rollout_ref.actor
+    rollout = config.actor_rollout_ref.rollout
+    reference = config.actor_rollout_ref.ref
+    method_description = (
+        f"Draft prompt, {config.draft_grpo.num_drafts} x {config.draft_grpo.num_continuations_per_draft} "
+        "branching and segmented advantages; "
+        "strict-format correctness during warmup, then binary boxed correctness."
+        if config.algorithm.adv_estimator == "draft_grpo" else
+        "Ordinary GRPO prompt and binary correctness reward; no reflection generations or rewards."
+    )
+    return {
+        "reference_recipe": "emo-r3/examples/qwen3_5_2b_emoset.yaml",
+        "optimizer": OmegaConf.to_container(actor.optim, resolve=True),
+        "actor_strategy": actor.strategy,
+        "actor_mixed_precision": OmegaConf.to_container(actor.fsdp_config.mixed_precision, resolve=True),
+        "reference_mixed_precision": OmegaConf.to_container(reference.fsdp_config.mixed_precision, resolve=True),
+        "kl_loss_coef": actor.kl_loss_coef,
+        "kl_loss_type": actor.kl_loss_type,
+        "clip_ratio_low": actor.clip_ratio_low,
+        "clip_ratio_high": actor.clip_ratio_high,
+        "clip_ratio_c": actor.clip_ratio_c,
+        "loss_agg_mode": actor.loss_agg_mode,
+        "use_precomputed_old_log_probs": actor.use_rollout_log_probs,
+        "images_per_step": config.data.train_batch_size,
+        "responses_per_image": rollout.n,
+        "micro_batch_size": actor.ppo_micro_batch_size_per_gpu,
+        "validation_batch_size": config.data.val_batch_size,
+        "validation_sampling": OmegaConf.to_container(rollout.val_kwargs, resolve=True),
+        "rollout_execution": rollout_execution_summary(config),
+        "implementation_differences": [
+            method_description,
+            "Draftout uses async rollout; EMO-R3 uses sync rollout.",
+            "Draftout's FSDP reference uses CPUOffload; EMO-R3 manually offloads reference parameters.",
+        ],
+    }
+
+
 def check_config(config: DictConfig) -> None:
     """Validate the actual verl configs before creating any Ray/GPU workers."""
     from verl.trainer.ppo.utils import need_critic, need_reference_policy
@@ -116,18 +193,32 @@ def check_config(config: DictConfig) -> None:
 
     actor = config.actor_rollout_ref.actor
     rollout = config.actor_rollout_ref.rollout
+    if rollout.enable_prefix_caching and not config.get("internvl", False):
+        engine = rollout.get("engine_kwargs", {}).get("vllm", {}) or {}
+        if engine.get("mamba_cache_mode") != "align":
+            raise ValueError("Qwen3.5 prefix caching requires explicit mamba_cache_mode=align.")
+        if not rollout.enable_chunked_prefill or engine.get("disable_chunked_mm_input", False):
+            raise ValueError("Qwen3.5 align prefix caching requires chunked prefill and chunked MM input.")
     estimator = config.algorithm.adv_estimator
     if estimator not in ("grpo", "draft_grpo") or actor.policy_loss.loss_mode != "vanilla":
         raise ValueError("This entry point requires GRPO/draft GRPO advantages and vanilla clipped policy loss.")
     if estimator == "draft_grpo":
+        from emotion_grpo.draft_shape import draft_group_size
+        from emotion_grpo.draft_training import get_advantage_mode, get_opsd_alpha
+
         draft = config.get("draft_grpo")
         if draft is None:
             raise ValueError("Draft GRPO requires the draft_grpo configuration.")
-        for key in ("num_drafts", "num_continuations_per_draft"):
-            if draft.get(key) != 2:
-                raise ValueError(f"Draft GRPO requires {key}=2.")
-        if rollout.n != 4:
-            raise ValueError("Draft GRPO requires rollout.n=4 for its 2 x 2 leaves.")
+        get_opsd_alpha(draft)
+        mode = get_advantage_mode(draft)
+        group_size = draft_group_size(
+            draft.get("num_drafts"), draft.get("num_continuations_per_draft"), advantage_mode=mode
+        )
+        if rollout.n != group_size:
+            raise ValueError(
+                f"Draft GRPO requires rollout.n={group_size} for "
+                f"{draft.num_drafts} drafts x {draft.num_continuations_per_draft} continuations."
+            )
         if draft.get("warmup_steps") != 20:
             raise ValueError("Draft GRPO requires warmup_steps=20 for fresh-run warmup.")
         if not isinstance(draft.get("warmup_on_resume", False), bool):
@@ -138,8 +229,8 @@ def check_config(config: DictConfig) -> None:
                 raise ValueError(f"Draft GRPO requires a finite {key}.")
         if not 0 <= draft.ema_beta < 1 or not 0 <= draft.shrink_min <= 1 or draft.eps <= 0:
             raise ValueError("Draft GRPO requires ema_beta in [0,1), shrink_min in [0,1], and eps > 0.")
-        if config.algorithm.norm_adv_by_std_in_grpo:
-            raise ValueError("Draft GRPO forbids GRPO advantage normalization and whitening.")
+        if config.algorithm.norm_adv_by_std_in_grpo != (mode == "grpo"):
+            raise ValueError("Only the ordinary GRPO advantage controls use group standardization.")
         expected_manager = "emotion_grpo.draft_rollout.DraftAgentLoopManager"
         if rollout.agent.get("agent_loop_manager_class") != expected_manager:
             raise ValueError(f"Draft GRPO requires rollout.agent.agent_loop_manager_class={expected_manager}.")
@@ -151,7 +242,32 @@ def check_config(config: DictConfig) -> None:
         raise ValueError("Ordinary GRPO requires custom_reward_function.name=compute_grpo_score.")
     if rollout.n < 2 or not rollout.do_sample or rollout.temperature <= 0:
         raise ValueError("GRPO requires at least two sampled answers per image and temperature > 0.")
-    if need_reference_policy(config) or need_critic(config) or config.reward_model.enable:
+    aligned = config.get("emor3_alignment", False)
+    use_reference_policy = need_reference_policy(config)
+    if need_critic(config) or config.reward_model.enable:
+        raise ValueError("These GRPO recipes require critic and reward model disabled.")
+    if aligned:
+        if not actor.use_kl_loss or actor.kl_loss_coef <= 0 or config.algorithm.use_kl_in_reward:
+            raise ValueError("EMO-R3 parameter alignment requires positive actor KL loss without KL in rewards.")
+        # Check the same socket limit that Ray enforces during Node creation.
+        # This needs no Ray cluster or GPU, so --check catches launch-path errors.
+        from ray._common.utils import get_ray_temp_dir
+        from ray._private.utils import validate_socket_filepath
+
+        temp_dir = config.ray_kwargs.ray_init.get("_temp_dir") or get_ray_temp_dir()
+        socket_path = str(
+            Path(temp_dir).absolute()
+            / "session_2000-01-01_00-00-00_000000_2147483647"
+            / "sockets" / "plasma_store"
+        )
+        try:
+            validate_socket_filepath(socket_path)
+        except OSError as error:
+            raise ValueError(
+                f"Ray temporary directory is too long for Unix sockets: {temp_dir}. "
+                "Set RAY_TMPDIR to a shorter path such as /tmp/grpo_emor3."
+            ) from error
+    elif use_reference_policy:
         raise ValueError("This recipe uses correctness only, with KL, critic and reward model disabled.")
     if actor.entropy_coeff != 0:
         raise ValueError("This recipe uses no entropy bonus.")
@@ -174,6 +290,16 @@ def check_config(config: DictConfig) -> None:
     elif min(actor_micro_batch, log_prob_micro_batch) < 2:
         # Transformers 5.5 only applies the recurrent padding mask for B > 1.
         raise ValueError("Padded Qwen3.5 forwards require micro batches >= 2; for batch 1 enable remove_padding.")
+    if use_reference_policy:
+        reference = config.actor_rollout_ref.ref
+        ref_micro_batch = reference.log_prob_micro_batch_size_per_gpu
+        if reference.log_prob_use_dynamic_bsz or not ref_micro_batch:
+            raise ValueError("The Qwen3.5 reference requires a fixed positive per-GPU micro batch size.")
+        expected_min = 1 if config.actor_rollout_ref.model.use_remove_padding else 2
+        if ref_micro_batch < expected_min or (
+            config.actor_rollout_ref.model.use_remove_padding and ref_micro_batch != 1
+        ):
+            raise ValueError("Reference micro batches must follow the same Qwen3.5 padding rules as the actor.")
     if rollout.max_model_len < config.data.max_prompt_length + config.data.max_response_length:
         raise ValueError("rollout.max_model_len must cover max_prompt_length + max_response_length.")
     if config.trainer.n_gpus_per_node < 1:
@@ -190,7 +316,10 @@ def check_config(config: DictConfig) -> None:
                 f"{name} ({size} answers) must be divisible by GPU count ({world_size}) "
                 f"* per-GPU micro batch ({micro_batch}); adjust the batch size or GPU count."
             )
-    validate_config(config, use_reference_policy=False, use_critic=False)
+    if use_reference_policy:
+        if config.data.train_batch_size * rollout.n % (world_size * ref_micro_batch):
+            raise ValueError("The reference micro batch size must divide the response batch across GPUs.")
+    validate_config(config, use_reference_policy=use_reference_policy, use_critic=False)
     omega_conf_to_dataclass(rollout)
 
 
@@ -206,11 +335,18 @@ def check_data(config: DictConfig) -> dict:
     if not (model_path / "config.json").is_file():
         raise FileNotFoundError(f"Local model directory is missing config.json: {model_path}")
     model_config = json.loads((model_path / "config.json").read_text())
-    if model_config.get("model_type") != "qwen3_5":
-        raise ValueError("This recipe is configured for the local Qwen3.5 multimodal models.")
+    internvl = config.get("internvl", False)
+    expected_type = "internvl" if internvl else "qwen3_5"
+    if model_config.get("model_type") != expected_type:
+        raise ValueError(f"Expected {expected_type} weights at {model_path}.")
     tokenizer = hf_tokenizer(str(model_path), trust_remote_code=False)
     processor = hf_processor(str(model_path), trust_remote_code=False, use_fast=True)
-    if processor is None or processor.image_processor.patch_size != config.data.image_patch_size:
+    if internvl:
+        from verl.utils.internvl import internvl_images, internvl_inputs, is_internvl
+
+        if not is_internvl(processor) or model_config["vision_config"]["patch_size"] != [config.data.image_patch_size] * 2:
+            raise ValueError("Expected the native InternVL processor and a matching image patch size.")
+    elif processor is None or processor.image_processor.patch_size != config.data.image_patch_size:
         raise ValueError("The dataset image_patch_size must match the model's image processor.")
     reward_fn = get_custom_reward_fn(config)
     if reward_fn is None:
@@ -221,6 +357,10 @@ def check_data(config: DictConfig) -> dict:
     result = {"model": str(model_path), "prompt_style": prompt_style, "splits": {}}
     if draft_method:
         result["method"] = "draft_grpo_v1"
+        result["advantage_mode"] = config.draft_grpo.get("advantage_mode", "sae")
+        result["layout"] = [config.draft_grpo.num_drafts, config.draft_grpo.num_continuations_per_draft]
+        if config.draft_grpo.get("opsd_alpha", 0.0):
+            result["analysis_opsd"] = prompt_contract(config)["draft_grpo"]["analysis_opsd"]
     expected_prompt = get_prompt(prompt_style).removeprefix("<image>\n")
     split_ids = {}
     for split, paths in (("train", config.data.train_files), ("val", config.data.val_files)):
@@ -260,9 +400,12 @@ def check_data(config: DictConfig) -> dict:
             if label in seen_labels:
                 continue
             seen_labels.add(label)
-            pil_images, videos = asyncio.run(
-                dataset.process_vision_info(messages, image_patch_size=config.data.image_patch_size, config=config.data)
-            )
+            if internvl:
+                pil_images, videos = internvl_images(messages), None
+            else:
+                pil_images, videos = asyncio.run(
+                    dataset.process_vision_info(messages, image_patch_size=config.data.image_patch_size, config=config.data)
+                )
             if videos:
                 raise ValueError("EmoSet must contain images only.")
             rendered = processor.apply_chat_template(
@@ -270,16 +413,20 @@ def check_data(config: DictConfig) -> dict:
             )
             if str(image_path) in rendered or image_path.name in rendered:
                 raise ValueError("Image paths must not be exposed in the model's text prompt.")
-            inputs = processor(text=[rendered], images=pil_images, return_tensors="pt")
+            if internvl:
+                inputs = internvl_inputs(processor, rendered, pil_images)
+            else:
+                inputs = processor(text=[rendered], images=pil_images, return_tensors="pt")
             length = inputs.input_ids.shape[-1]
             if length > config.data.max_prompt_length:
                 raise ValueError(f"{split}[{index}] prompt length {length} exceeds max_prompt_length.")
-            rope_kwargs = {"image_grid_thw": inputs.image_grid_thw}
-            if "mm_token_type_ids" in inputs:
-                rope_kwargs["mm_token_type_ids"] = inputs.mm_token_type_ids
-            processor.get_rope_index(
-                input_ids=inputs.input_ids, attention_mask=inputs.attention_mask, **rope_kwargs
-            )
+            if not internvl:
+                rope_kwargs = {"image_grid_thw": inputs.image_grid_thw}
+                if "mm_token_type_ids" in inputs:
+                    rope_kwargs["mm_token_type_ids"] = inputs.mm_token_type_ids
+                processor.get_rope_index(
+                    input_ids=inputs.input_ids, attention_mask=inputs.attention_mask, **rope_kwargs
+                )
             prompt_lengths.append(length)
             plan = "Examine the facial expression and the surrounding scene."
             analysis = "The visible scene supports the selected emotion."
@@ -341,6 +488,9 @@ def main(config: DictConfig) -> None:
                 "Use scripts/run_emoset_grpo.sh --check for CPU validation."
             )
     result = check_data(config)
+    result["rollout_execution"] = rollout_execution_summary(config)
+    if config.get("emor3_alignment", False):
+        result["emor3_alignment"] = emor3_alignment_summary(config)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if config.dry_run:
         print("CPU preflight passed. Model weights, GPU rollout and distributed training were not exercised.")

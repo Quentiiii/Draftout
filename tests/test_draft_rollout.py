@@ -1,4 +1,4 @@
-"""CPU fake-server checks for the two-by-two rollout contract."""
+"""CPU fake-server checks for the Draftout rollout contract."""
 
 import asyncio
 import concurrent.futures
@@ -21,7 +21,7 @@ from emotion_grpo.draft_rollout import (
     split_draft_input,
     validate_draft_prefix,
 )
-from verl.experimental.agent_loop.agent_loop import AgentLoopManager
+from verl.experimental.agent_loop.agent_loop import AgentLoopManager, AsyncLLMServerManager
 from verl.protocol import DataProto
 from verl.workers.rollout.replica import TokenOutput
 
@@ -59,10 +59,11 @@ class TinyTokenizer:
         return result
 
 
-def configuration(response_length=12):
+def configuration(response_length=12, num_continuations=2):
     return OmegaConf.create({
+        "draft_grpo": {"num_drafts": 2, "num_continuations_per_draft": num_continuations},
         "actor_rollout_ref": {"rollout": {
-            "n": 4, "prompt_length": 5, "response_length": response_length,
+            "n": 2 * num_continuations, "prompt_length": 5, "response_length": response_length,
             "max_model_len": 30, "temperature": 1.0, "top_p": 1.0, "top_k": -1,
             "calculate_log_probs": True, "val_kwargs": {},
         }},
@@ -85,8 +86,6 @@ class FakeServer:
             ids = self.draft_ids[self.draft_count % 2]
             self.draft_count += 1
         else:
-            if self.draft_count < 2:
-                raise AssertionError("Suffix dispatched before both drafts")
             ids = self.suffix_ids or [30 + (self.suffix_count % 4), 99]
             self.suffix_count += 1
         await asyncio.sleep(0)
@@ -97,9 +96,9 @@ class FakeServer:
         )
 
 
-def make_agent(server=None, response_length=12):
+def make_agent(server=None, response_length=12, num_continuations=2):
     agent = object.__new__(DraftImageAgent)
-    agent.config = configuration(response_length)
+    agent.config = configuration(response_length, num_continuations)
     agent.server_manager = server or FakeServer()
     agent.tokenizer = TinyTokenizer()
     agent.validate = False
@@ -275,6 +274,8 @@ class DraftGenerationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(trajectory.extra_fields, {
                 "image_id": "image-a", "draft_id": j, "branch_id": k, "draft_token_count": 3,
                 "draft_fallback": False, "draft_fallback_reason": "",
+                "draft_cached_tokens": None, "continuation_cached_tokens": None,
+                "continuation_prompt_tokens": 5,
             })
             self.assertEqual(trajectory.response_logprobs, [-float(token) / 100 for token in trajectory.response_ids])
             continuation = agent.server_manager.calls[2 + row]
@@ -284,13 +285,265 @@ class DraftGenerationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(continuation["sampling_params"]["max_tokens"], 9)
             self.assertNotIn("stop", continuation["sampling_params"])
         first, second = agent.server_manager.calls[:2]
-        self.assertNotEqual(first["request_id"], second["request_id"])
+        self.assertEqual(first["request_id"], second["request_id"])
+        self.assertEqual(len({call["request_id"] for call in agent.server_manager.calls}), 1)
         for draft_call in (first, second):
             self.assertEqual(draft_call["prompt_ids"], [90, 91])
             self.assertEqual(draft_call["sampling_params"]["stop"], ["</draft>"])
             self.assertTrue(draft_call["sampling_params"]["include_stop_str_in_output"])
             self.assertFalse(draft_call["sampling_params"]["ignore_eos"])
             self.assertEqual(draft_call["sampling_params"]["max_tokens"], 11)
+
+    async def test_flat_control_runs_four_independent_drafts_with_one_continuation(self):
+        agent = make_agent()
+        agent.config.draft_grpo.update(num_drafts=4, num_continuations_per_draft=1, advantage_mode="grpo")
+        leaves = await agent.run_draft_rollout({"temperature": 1.0}, raw_prompt=[], uid="flat")
+        self.assertEqual(agent.server_manager.draft_count, 4)
+        self.assertEqual(agent.server_manager.suffix_count, 4)
+        self.assertEqual([(x.extra_fields["draft_id"], x.extra_fields["branch_id"]) for x in leaves],
+                         [(0, 0), (1, 0), (2, 0), (3, 0)])
+        agent.config.draft_grpo.advantage_mode = "sae"
+        with self.assertRaises(DraftRolloutError):
+            await agent.run_draft_rollout({"temperature": 1.0}, raw_prompt=[], uid="flat")
+
+    async def test_two_by_four_branches_and_independent_terminal_fallbacks(self):
+        prefix = [10, 15, 13]
+        terminated = [10, 11, 99]
+        server = FakeServer(draft_ids=[prefix, terminated])
+        agent = make_agent(server, num_continuations=4)
+        trajectories = await agent.run_draft_rollout({"temperature": 1.0}, raw_prompt=[], uid="image")
+
+        self.assertEqual(server.draft_count, 2)
+        self.assertEqual(server.suffix_count, 7)
+        self.assertEqual(
+            [(t.extra_fields["draft_id"], t.extra_fields["branch_id"]) for t in trajectories],
+            [(draft, branch) for draft in range(2) for branch in range(4)],
+        )
+        requests = [c["prompt_ids"] for c in server.calls if not c["sampling_params"].get("stop")]
+        self.assertEqual(requests.count([90, 91] + prefix), 4)
+        self.assertEqual(requests.count([90, 91]), 3)
+        for leaf in trajectories[:4]:
+            self.assertEqual(leaf.response_ids[:len(prefix)], prefix)
+            self.assertEqual(leaf.extra_fields["draft_token_count"], len(prefix))
+        self.assertEqual(trajectories[4].response_ids, terminated)
+        for leaf in trajectories[4:]:
+            self.assertTrue(leaf.extra_fields["draft_fallback"])
+            self.assertEqual(leaf.extra_fields["draft_token_count"], 0)
+
+    async def test_fast_draft_continues_before_sibling_finishes_and_outputs_stay_ordered(self):
+        for slow_draft in (0, 1):
+            with self.subTest(slow_draft=slow_draft):
+                release = asyncio.Event()
+                fast_branches_finished = asyncio.Event()
+
+                class PipelinedServer(FakeServer):
+                    async def generate(self, **kwargs):
+                        self.calls.append(kwargs)
+                        if kwargs["sampling_params"].get("stop"):
+                            draft_id = self.draft_count
+                            self.draft_count += 1
+                            if draft_id == slow_draft:
+                                await release.wait()
+                            ids = self.draft_ids[draft_id]
+                        else:
+                            prefix = kwargs["prompt_ids"][2:]
+                            draft_id = self.draft_ids.index(prefix)
+                            branch_id = sum(
+                                call["prompt_ids"] == kwargs["prompt_ids"] for call in self.calls
+                            ) - 1
+                            ids = [30 + 2 * draft_id + branch_id, 99]
+                            await asyncio.sleep(0)
+                            if draft_id != slow_draft and branch_id == 1:
+                                fast_branches_finished.set()
+                        return TokenOutput(token_ids=list(ids), log_probs=None, stop_reason="completed")
+
+                server = PipelinedServer()
+                pending = asyncio.create_task(make_agent(server).run_draft_rollout(
+                    {"temperature": 0.7, "top_p": 0.9, "top_k": 50}, raw_prompt=[], uid="pipeline",
+                ))
+                try:
+                    await asyncio.wait_for(fast_branches_finished.wait(), timeout=2)
+                    self.assertFalse(pending.done())
+                    self.assertEqual(len(server.calls), 4, "Both fast continuations must run before the slow draft returns")
+                    self.assertEqual(server.draft_count, 2)
+                finally:
+                    release.set()
+                outputs = await asyncio.wait_for(pending, timeout=2)
+                self.assertEqual(len(server.calls), 6)
+                self.assertEqual([(row.extra_fields["draft_id"], row.extra_fields["branch_id"]) for row in outputs],
+                                 [(0, 0), (0, 1), (1, 0), (1, 1)])
+                for index, row in enumerate(outputs):
+                    self.assertEqual(row.response_ids, server.draft_ids[index // 2] + [30 + index, 99])
+                for call in server.calls:
+                    self.assertEqual({key: call["sampling_params"][key] for key in ("temperature", "top_p", "top_k")},
+                                     {"temperature": 0.7, "top_p": 0.9, "top_k": 50})
+
+    async def test_image_affinity_selects_one_server_with_distinct_engine_request_ids(self):
+        backends = [FakeServer(), FakeServer()]
+        handles = [SimpleNamespace(generate=SimpleNamespace(remote=backend.generate)) for backend in backends]
+        manager = AsyncLLMServerManager(configuration(), handles)
+        agents = [make_agent(manager), make_agent(manager)]
+        for index, agent in enumerate(agents):
+            agent.process_vision_info = AsyncMock(return_value={"images": [f"image-{index}"]})
+        with patch.object(manager, "_choose_server", wraps=manager._choose_server) as choose:
+            outputs = await asyncio.gather(*(
+                agent.run_draft_rollout({"temperature": 1.0}, raw_prompt=[], uid=f"image-{index}")
+                for index, agent in enumerate(agents)
+            ))
+        self.assertEqual([len(rows) for rows in outputs], [4, 4])
+        self.assertEqual([len(backend.calls) for backend in backends], [6, 6])
+        image_groups = [{tuple(call["image_data"]) for call in backend.calls} for backend in backends]
+        self.assertTrue(all(len(images) == 1 for images in image_groups))
+        self.assertNotEqual(image_groups[0], image_groups[1])
+        affinity_ids = [call.args[0] for call in choose.call_args_list]
+        self.assertEqual(len(set(affinity_ids)), 2)
+        self.assertTrue(all(affinity_ids.count(value) == 6 for value in set(affinity_ids)))
+        engine_ids = [call["request_id"] for backend in backends for call in backend.calls]
+        self.assertEqual(len(engine_ids), 12)
+        self.assertEqual(len(set(engine_ids)), 12, "Sharing server affinity must never reuse an active engine request ID")
+        self.assertTrue(set(engine_ids).isdisjoint(affinity_ids))
+
+    async def test_cancellation_drains_overlapping_draft_and_suffix_without_starting_more_suffixes(self):
+        release = asyncio.Event()
+        suffixes_started = asyncio.Event()
+
+        class OverlappingServer(FakeServer):
+            def __init__(self):
+                super().__init__()
+                self.finished = []
+
+            async def generate(self, **kwargs):
+                self.calls.append(kwargs)
+                call_id = len(self.calls) - 1
+                if kwargs["sampling_params"].get("stop"):
+                    draft_id = self.draft_count
+                    self.draft_count += 1
+                    if draft_id == 1:
+                        await release.wait()
+                    ids = self.draft_ids[draft_id]
+                else:
+                    self.suffix_count += 1
+                    if self.suffix_count == 2:
+                        suffixes_started.set()
+                    await release.wait()
+                    ids = [30, 99]
+                self.finished.append(call_id)
+                return TokenOutput(token_ids=list(ids), log_probs=None, stop_reason="completed")
+
+        server = OverlappingServer()
+        pending = asyncio.create_task(make_agent(server).run_draft_rollout(
+            {"temperature": 1.0}, raw_prompt=[], uid="cancel-overlap",
+        ))
+        try:
+            await asyncio.wait_for(suffixes_started.wait(), timeout=2)
+            self.assertEqual(len(server.calls), 4)
+            pending.cancel()
+            await asyncio.sleep(0)
+            pending.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(pending.done())
+            self.assertEqual(server.finished, [0])
+        finally:
+            release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(pending, timeout=2)
+        self.assertEqual(len(server.calls), 4, "Cancelled image must not start the slow draft's continuations")
+        self.assertCountEqual(server.finished, range(4))
+
+    async def test_first_suffix_error_survives_later_draft_error_and_cancellation_while_draining(self):
+        release_draft = asyncio.Event()
+        release_suffix = asyncio.Event()
+        suffix_failed = asyncio.Event()
+        sibling_suffix_started = asyncio.Event()
+        draft_failed = asyncio.Event()
+        first = DraftRolloutError("first suffix failed")
+        second = RuntimeError("later draft failed")
+
+        class FailingPipelineServer(FakeServer):
+            def __init__(self):
+                super().__init__()
+                self.sibling_finished = False
+
+            async def generate(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs["sampling_params"].get("stop"):
+                    draft_id = self.draft_count
+                    self.draft_count += 1
+                    if draft_id == 1:
+                        await release_draft.wait()
+                        draft_failed.set()
+                        raise second
+                    return TokenOutput(token_ids=self.draft_ids[0], log_probs=None, stop_reason="completed")
+                branch_id = self.suffix_count
+                self.suffix_count += 1
+                if branch_id == 0:
+                    suffix_failed.set()
+                    raise first
+                sibling_suffix_started.set()
+                await release_suffix.wait()
+                self.sibling_finished = True
+                return TokenOutput(token_ids=[30, 99], log_probs=None, stop_reason="completed")
+
+        server = FailingPipelineServer()
+        with self.assertLogs("emotion_grpo.draft_rollout", level="ERROR"):
+            pending = asyncio.create_task(make_agent(server).run_draft_rollout(
+                {"temperature": 1.0}, raw_prompt=[], uid="failure-overlap",
+            ))
+            try:
+                await asyncio.wait_for(suffix_failed.wait(), timeout=2)
+                await asyncio.wait_for(sibling_suffix_started.wait(), timeout=2)
+                pending.cancel()
+                release_draft.set()
+                await asyncio.wait_for(draft_failed.wait(), timeout=2)
+                self.assertFalse(pending.done(), "Neither a later failure nor cancellation may skip draining")
+                self.assertFalse(server.sibling_finished)
+            finally:
+                release_draft.set()
+                release_suffix.set()
+            with self.assertRaises(DraftRolloutError) as caught:
+                await asyncio.wait_for(pending, timeout=2)
+        self.assertIs(caught.exception, first)
+        self.assertTrue(server.sibling_finished)
+        self.assertEqual(len(server.calls), 4)
+
+    async def test_cache_diagnostics_preserve_reported_hits_and_actual_continuation_prompt_lengths(self):
+        class CacheReportingServer(FakeServer):
+            async def generate(self, **kwargs):
+                call_index = len(self.calls)
+                result = await super().generate(**kwargs)
+                result.num_cached_tokens = call_index
+                return result
+
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                prefixes = [[30, 99], [10, 15, 12]] if fallback else None
+                server = CacheReportingServer(draft_ids=prefixes)
+                with patch("emotion_grpo.draft_rollout.logger.warning"):
+                    outputs = await make_agent(server).run_draft_rollout(
+                        {"temperature": 1.0}, raw_prompt=[], uid="cache-stats",
+                    )
+                fields = [row.extra_fields for row in outputs]
+                self.assertEqual([row["draft_cached_tokens"] for row in fields], [0, 0, 1, 1])
+                self.assertEqual([row["continuation_cached_tokens"] for row in fields],
+                                 [None, 2, 3, 4] if fallback else [2, 3, 4, 5])
+                self.assertEqual([row["continuation_prompt_tokens"] for row in fields],
+                                 [0, 2, 5, 5] if fallback else [5, 5, 5, 5])
+                self.assertEqual([len(row.response_ids) for row in outputs],
+                                 [2, 2, 5, 5] if fallback else [5, 5, 5, 5])
+
+    async def test_cache_diagnostics_accept_backends_without_cache_statistics(self):
+        class LegacyServer(FakeServer):
+            async def generate(self, **kwargs):
+                result = await super().generate(**kwargs)
+                return SimpleNamespace(**result.model_dump(exclude={"num_cached_tokens"}))
+
+        outputs = await make_agent(LegacyServer()).run_draft_rollout(
+            {"temperature": 1.0}, raw_prompt=[], uid="legacy-cache-stats",
+        )
+        for row in outputs:
+            self.assertIsNone(row.extra_fields["draft_cached_tokens"])
+            self.assertIsNone(row.extra_fields["continuation_cached_tokens"])
+            self.assertEqual(row.extra_fields["continuation_prompt_tokens"], 5)
 
     async def test_budget_and_suffix_truncation_retain_sampled_tokens(self):
         # One suffix token remains: no fake EOS is appended to a length cutoff.
@@ -572,10 +825,10 @@ class DraftBoundaryTests(unittest.TestCase):
             validate_draft_prefix(TinyTokenizer(), [10, 11, 12], 3)
 
 
-def repeated_images(num_images=3):
+def repeated_images(num_images=3, rows_per_image=4):
     return DataProto.from_dict(non_tensors={
-        "uid": np.repeat(np.array([f"image-{i}" for i in range(num_images)], dtype=object), 4),
-        "index": np.repeat(np.arange(num_images), 4),
+        "uid": np.repeat(np.array([f"image-{i}" for i in range(num_images)], dtype=object), rows_per_image),
+        "index": np.repeat(np.arange(num_images), rows_per_image),
     }, meta_info={"draft_rollout": True})
 
 
@@ -615,7 +868,8 @@ class DraftDispatchTests(unittest.TestCase):
 
     def test_manager_gathers_all_images_once_and_cleans_up_on_failure(self):
         manager = object.__new__(DraftAgentLoopManager)
-        manager.config = configuration()
+        manager.config = configuration(num_continuations=4)
+        rows_per_image = manager.config.actor_rollout_ref.rollout.n
         manager.reward_model_manager = None
         manager.wake_up = Mock()
         manager.sleep = Mock()
@@ -624,10 +878,10 @@ class DraftDispatchTests(unittest.TestCase):
 
         def generate(chunk):
             dispatched.append(chunk.non_tensor_batch["uid"].tolist())
-            size = 4 * len(chunk)
+            size = rows_per_image * len(chunk)
             return DataProto.from_dict(
                 tensors={"prompts": torch.zeros(size, 5, dtype=torch.long)},
-                non_tensors={"image_id": np.repeat(chunk.non_tensor_batch["uid"], 4)},
+                non_tensors={"image_id": np.repeat(chunk.non_tensor_batch["uid"], rows_per_image)},
                 meta_info={"metrics": [{"generate_sequences": 1.0}] * size},
             )
 
@@ -635,10 +889,10 @@ class DraftDispatchTests(unittest.TestCase):
             SimpleNamespace(generate_draft_sequences=SimpleNamespace(remote=generate)) for _ in range(2)
         ]
         with patch("emotion_grpo.draft_rollout.ray.get", side_effect=lambda values: values):
-            output = manager.generate_sequences(repeated_images())
+            output = manager.generate_sequences(repeated_images(rows_per_image=rows_per_image))
         self.assertEqual(dispatched, [["image-0", "image-1"], ["image-2"]])
         self.assertEqual(output.non_tensor_batch["image_id"].tolist(),
-                         ["image-0"] * 4 + ["image-1"] * 4 + ["image-2"] * 4)
+                         ["image-0"] * 8 + ["image-1"] * 8 + ["image-2"] * 8)
         manager.wake_up.assert_called_once()
         manager.sleep.assert_called_once()
         manager.sleep.reset_mock()
@@ -646,7 +900,7 @@ class DraftDispatchTests(unittest.TestCase):
                 patch("emotion_grpo.draft_rollout.ray.wait", side_effect=lambda refs, **kwargs: (refs, [])), \
                 self.assertLogs("emotion_grpo.draft_rollout", level="ERROR"):
             with self.assertRaisesRegex(DraftRolloutError, "invalid"):
-                manager.generate_sequences(repeated_images())
+                manager.generate_sequences(repeated_images(rows_per_image=rows_per_image))
         manager.sleep.assert_called_once()
 
     def test_failed_worker_cannot_sleep_until_sibling_completes_and_cleanup_preserves_original(self):
